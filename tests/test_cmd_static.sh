@@ -38,4 +38,39 @@ for _F in windows/START-RSYNC-SERVER.cmd README.md pull.sh; do
     t_assert_eq "nein" "$_Bad" "$_F empfiehlt nicht die bash -c \"\$(curl ...)\"-Form"
 done
 
+# Issue #6: ein Pfad wie C:\Users\O'Brien\Mein Bundle & Co\$x darf nie in eine
+# PowerShell-Kommandozeile eingesetzt werden (%~dp0 / %~f0 / %CD% in einer
+# "powershell"-Zeile). Er geht ueber $env:W2U_DIR / $env:W2U_SELF. Das ist die
+# Eigenschaft, die ', &, $, ` und Leerzeichen unschaedlich macht.
+for _F in windows/START-RSYNC-SERVER.cmd windows/STOP-RSYNC-SERVER.cmd; do
+    _Interp="$(grep -i 'powershell' "$_Root/$_F" | grep -v '^[[:space:]]*::' | grep -c '%~dp0\|%~f0\|%~d0\|%CD%\|%cd%')"
+    t_assert_eq "0" "$_Interp" "$_F: kein Pfad (%~dp0/%~f0) in einer powershell-Zeile"
+    _Env="$(grep -c '^set "W2U_DIR=%~dp0"$' "$_Root/$_F")"
+    t_assert_eq "1" "$_Env" "$_F: W2U_DIR wird gesetzt"
+    _Env="$(grep -c '^set "W2U_SELF=%~f0"$' "$_Root/$_F")"
+    t_assert_eq "1" "$_Env" "$_F: W2U_SELF wird gesetzt"
+    # Die Pruefung sperrt nur noch !, nicht mehr '
+    _Guard="$(grep -c 'findstr /C:"!" /C:"'"'"'"' "$_Root/$_F")"
+    t_assert_eq "0" "$_Guard" "$_F: der Ordnerpfad-Riegel sperrt kein ' mehr"
+done
+
+# Echter Test nur mit pwsh: die Kommandozeile der Aufgaben-XML (die haerteste
+# Stelle: Escape, TrimEnd, -replace) laeuft gegen ein Verzeichnis, dessen Name
+# ' & $ ` und Leerzeichen enthaelt. Ohne pwsh wird NICHT behauptet, es sei
+# getestet - dann steht hier ein SKIP, und es bleibt der statische Test oben.
+if command -v pwsh >/dev/null 2>&1; then
+    _Tmp="$(mktemp -d)"
+    _Dir="$_Tmp/O'Brien/Mein Bundle & Co/\$x\`y/"
+    mkdir -p "$_Dir"
+    printf '<W>@WORKDIR@</W>' > "$_Dir/rsyncd.task.template"
+    _Line="$(grep -i 'powershell.*rsyncd.task.template' "$_Root/windows/START-RSYNC-SERVER.cmd")"
+    _Body="${_Line#*-Command \"}"
+    _Body="${_Body%\"}"
+    W2U_DIR="$_Dir" pwsh -NoProfile -Command "$_Body" >/dev/null 2>&1
+    t_assert_eq "ja" "$([ -f "$_Dir/w2u-task.xml" ] && echo ja || echo nein)" "pwsh: w2u-task.xml entsteht im Verzeichnis mit ' & \$ \` und Leerzeichen"
+    rm -rf "$_Tmp"
+else
+    t_skip "pwsh nicht installiert - Ausfuehrungstest der PowerShell-Zeile uebersprungen (nur statisch geprueft)"
+fi
+
 t_summary

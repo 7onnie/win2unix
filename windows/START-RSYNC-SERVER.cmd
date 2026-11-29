@@ -1,17 +1,22 @@
 @echo off
-:: Ein ! im Pfad frisst die verzoegerte Erweiterung bei jedem %~dp0, ein ' bricht
-:: jedes PowerShell-'%~dp0...'. Geprueft wird VOR setlocal, solange ! noch
-:: ein gewoehnliches Zeichen ist.
-echo "%~dp0" | findstr /C:"!" /C:"'" >nul
+:: Ein ! im Pfad frisst die verzoegerte Erweiterung bei jedem %~dp0. Geprueft
+:: wird VOR setlocal, solange ! noch ein gewoehnliches Zeichen ist.
+:: Ein ' ist dagegen erlaubt (Issue #6): der Pfad wird NIE in eine PowerShell-
+:: Kommandozeile eingesetzt, sondern ueber die Umgebungsvariablen W2U_DIR und
+:: W2U_SELF uebergeben und dort als $env:W2U_DIR gelesen. So kommen ', Leerzeichen,
+:: &, $ und ` unveraendert an. tests/test_cmd_static.sh haelt das fest.
+echo "%~dp0" | findstr /C:"!" >nul
 if not errorlevel 1 (
     echo.
-    echo  [!] Der Ordnerpfad enthaelt ! oder ' - damit funktioniert dieses Skript nicht.
+    echo  [!] Der Ordnerpfad enthaelt ! - damit funktioniert dieses Skript nicht.
     echo      Den Ordner umbenennen oder z.B. nach C:\win2unix\ kopieren.
     echo.
     pause
     exit /b 1
 )
 setlocal EnableExtensions EnableDelayedExpansion
+set "W2U_DIR=%~dp0"
+set "W2U_SELF=%~f0"
 title win2unix - rsync-Server
 
 :: ===========================================================================
@@ -115,7 +120,7 @@ if "!_IsAdmin!"=="nein" (
     echo  [i] Keine Administrator-Rechte - fordere sie an ^(UAC-Abfrage^)...
     rem -WorkingDirectory ist Pflicht: ein per RunAs gestartetes .cmd erbt das
     rem Verzeichnis des Aufrufers NICHT, es startet in C:\Windows\system32.
-    powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -ArgumentList 'elevated' -WorkingDirectory '%~dp0' -Verb RunAs"
+    powershell -NoProfile -Command "Start-Process -FilePath $env:W2U_SELF -ArgumentList 'elevated' -WorkingDirectory $env:W2U_DIR -Verb RunAs"
     if errorlevel 1 (
         echo  [^^!] Rechte-Anfrage abgebrochen oder fehlgeschlagen - nichts gestartet.
         echo.
@@ -168,7 +173,7 @@ if "!_HasPs!"=="nein" (
 ::        aufloest und nicht gegen den Ort von PowerShell.
 echo  [+] Ermittle IPv4-Adressen...
 del /q "w2u-ips.tmp" >nul 2>&1
-powershell -NoProfile -Command "$ips = @(Get-WmiObject Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=true' | ForEach-Object { $_.IPAddress } | Where-Object { $_ -like '*.*.*.*' -and $_ -ne '127.0.0.1' -and $_ -notlike '169.254.*' }); [IO.File]::WriteAllText('%~dp0w2u-ips.tmp', [string]::Join([string][char]10, $ips) + [string][char]10)"
+powershell -NoProfile -Command "$ips = @(Get-WmiObject Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=true' | ForEach-Object { $_.IPAddress } | Where-Object { $_ -like '*.*.*.*' -and $_ -ne '127.0.0.1' -and $_ -notlike '169.254.*' }); [IO.File]::WriteAllText($env:W2U_DIR + 'w2u-ips.tmp', [string]::Join([string][char]10, $ips) + [string][char]10)"
 
 set "_IsTask=ja"
 set "_IpCnt=0"
@@ -235,7 +240,7 @@ if defined _PortPid (
 ::        "c||500", und for/f fasst die zwei Trenner zu einem zusammen.
 echo  [+] Suche lokale Laufwerke...
 del /q "w2u-drives.tmp" >nul 2>&1
-powershell -NoProfile -Command "$rows = @(Get-WmiObject Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object { $d = $_.DeviceID.Substring(0,1).ToLower(); $l = ''; if ($_.VolumeName) { $l = ($_.VolumeName -replace '[^A-Za-z0-9 _.+-]', '').Trim() }; if (-not $l) { $l = 'ohne Label' }; $g = 0; if ($_.Size) { $g = [math]::Round($_.Size / 1GB) }; $d + '|' + $l + '|' + $g }); [IO.File]::WriteAllText('%~dp0w2u-drives.tmp', [string]::Join([string][char]10, $rows) + [string][char]10)"
+powershell -NoProfile -Command "$rows = @(Get-WmiObject Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object { $d = $_.DeviceID.Substring(0,1).ToLower(); $l = ''; if ($_.VolumeName) { $l = ($_.VolumeName -replace '[^A-Za-z0-9 _.+-]', '').Trim() }; if (-not $l) { $l = 'ohne Label' }; $g = 0; if ($_.Size) { $g = [math]::Round($_.Size / 1GB) }; $d + '|' + $l + '|' + $g }); [IO.File]::WriteAllText($env:W2U_DIR + 'w2u-drives.tmp', [string]::Join([string][char]10, $rows) + [string][char]10)"
 
 set "_DrvCnt=0"
 if exist "w2u-drives.tmp" (
@@ -334,7 +339,7 @@ echo  [+] Erzeuge rsyncd.conf ^(!_DrvCnt! Laufwerk^(e^)^)...
 :: hat. Das Bundle wandert per USB-Stick ueber mehrere Kisten in
 :: verschiedenen Subnetzen; genau dieser Fall ist hier der Normalfall.
 del /q "rsyncd.conf" >nul 2>&1
-powershell -NoProfile -Command "$t = [IO.File]::ReadAllText('%~dp0rsyncd.head.template') -replace '@HOSTSALLOW@', '!_Allow!'; [IO.File]::WriteAllText('%~dp0rsyncd.conf', ($t -replace ([string][char]13), ''))"
+powershell -NoProfile -Command "$t = [IO.File]::ReadAllText($env:W2U_DIR + 'rsyncd.head.template') -replace '@HOSTSALLOW@', '!_Allow!'; [IO.File]::WriteAllText($env:W2U_DIR + 'rsyncd.conf', ($t -replace ([string][char]13), ''))"
 if not exist "rsyncd.conf" (
     echo  [^^!] rsyncd.conf konnte nicht erzeugt werden - fehlt rsyncd.head.template?
     echo.
@@ -348,7 +353,7 @@ if not exist "rsyncd.conf" (
 set "_ConfBad="
 for /f "usebackq tokens=1,2,3 delims=|" %%A in ("w2u-drives.tmp") do (
     echo  [+]   Laufwerk %%A: ^(%%B, %%C GB^) als Modul [%%A]
-    powershell -NoProfile -Command "$m = [IO.File]::ReadAllText('%~dp0rsyncd.module.template') -replace '@DRIVE@', '%%A' -replace '@PATH@', '/cygdrive/%%A/' -replace '@LABEL@', '%%B (%%C GB)'; [IO.File]::AppendAllText('%~dp0rsyncd.conf', [string][char]10 + ($m -replace ([string][char]13), ''))"
+    powershell -NoProfile -Command "$m = [IO.File]::ReadAllText($env:W2U_DIR + 'rsyncd.module.template') -replace '@DRIVE@', '%%A' -replace '@PATH@', '/cygdrive/%%A/' -replace '@LABEL@', '%%B (%%C GB)'; [IO.File]::AppendAllText($env:W2U_DIR + 'rsyncd.conf', [string][char]10 + ($m -replace ([string][char]13), ''))"
     rem Je Laufwerk nachsehen, ob der Block wirklich in der Datei steht. Sonst
     rem waere ein Fehlschlag beim dritten von vier Laufwerken ein stiller
     rem Teilerfolg: Server laeuft, ein Laufwerk fehlt einfach.
@@ -393,7 +398,7 @@ powercfg /change monitor-timeout-ac 0 >nul 2>&1
 echo  [+] AENDERT DIESE MASCHINE: geplante Aufgabe "win2unix-rsyncd" ^(SYSTEM,
 echo      startet auch nach einem Neustart^). Entfernen: STOP-RSYNC-SERVER.cmd
 del /q "w2u-task.xml" >nul 2>&1
-powershell -NoProfile -Command "$d = '%~dp0'; if ($d.Length -gt 3) { $d = $d.TrimEnd([char]92) }; $e = [Security.SecurityElement]::Escape($d).Replace('$', '$$'); $t = [IO.File]::ReadAllText('%~dp0rsyncd.task.template') -replace '@WORKDIR@', $e; [IO.File]::WriteAllText('%~dp0w2u-task.xml', $t, [Text.Encoding]::Unicode)"
+powershell -NoProfile -Command "$d = $env:W2U_DIR; if ($d.Length -gt 3) { $d = $d.TrimEnd([char]92) }; $e = [Security.SecurityElement]::Escape($d).Replace('$', '$$'); $t = [IO.File]::ReadAllText($env:W2U_DIR + 'rsyncd.task.template') -replace '@WORKDIR@', $e; [IO.File]::WriteAllText($env:W2U_DIR + 'w2u-task.xml', $t, [Text.Encoding]::Unicode)"
 if not exist "w2u-task.xml" (
     echo  [^^!] Aufgabe konnte nicht vorbereitet werden - fehlt rsyncd.task.template?
     echo.
@@ -433,7 +438,7 @@ for /l %%W in (1,1,30) do (
 )
 if "!_Up!"=="nein" (
     echo  [^^!] Der Server lauscht nach 30 s nicht auf Port 873. Ende von rsyncd.log:
-    powershell -NoProfile -Command "Get-Content '%~dp0rsyncd.log' -ErrorAction SilentlyContinue | Select-Object -Last 15"
+    powershell -NoProfile -Command "Get-Content -LiteralPath ($env:W2U_DIR + 'rsyncd.log') -ErrorAction SilentlyContinue | Select-Object -Last 15"
     echo.
     echo      Aufgabe entfernen mit STOP-RSYNC-SERVER.cmd.
     del /q "w2u-ips.tmp" >nul 2>&1

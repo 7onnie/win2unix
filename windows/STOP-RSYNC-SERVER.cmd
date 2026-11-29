@@ -9,7 +9,20 @@
 :: Bleibt bewusst stehen (die Maschine wird verschrottet): Firewall-Regel und
 :: Energieeinstellungen.
 :: ===========================================================================
+:: Ein ! im Pfad frisst die verzoegerte Erweiterung; ein ' ist erlaubt (Issue #6):
+:: der Pfad geht ueber W2U_DIR/W2U_SELF an PowerShell, nie in den -Command-String.
+echo "%~dp0" | findstr /C:"!" >nul
+if not errorlevel 1 (
+    echo.
+    echo  [!] Der Ordnerpfad enthaelt ! - damit funktioniert dieses Skript nicht.
+    echo      Den Ordner umbenennen oder z.B. nach C:\win2unix\ kopieren.
+    echo.
+    pause
+    exit /b 1
+)
 setlocal EnableExtensions EnableDelayedExpansion
+set "W2U_DIR=%~dp0"
+set "W2U_SELF=%~f0"
 title win2unix - rsync-Server beenden
 cd /d "%~dp0" 2>nul
 
@@ -36,7 +49,7 @@ if "!_IsAdmin!"=="nein" (
         exit /b 1
     )
     echo  [i] Keine Administrator-Rechte - fordere sie an ^(UAC-Abfrage^)...
-    powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -ArgumentList 'elevated' -WorkingDirectory '%~dp0' -Verb RunAs"
+    powershell -NoProfile -Command "Start-Process -FilePath $env:W2U_SELF -ArgumentList 'elevated' -WorkingDirectory $env:W2U_DIR -Verb RunAs"
     if errorlevel 1 (
         echo  [^^!] Rechte-Anfrage abgebrochen oder fehlgeschlagen - nichts beendet.
         echo.
