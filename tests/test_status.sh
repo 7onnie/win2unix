@@ -188,6 +188,16 @@ _Bad="$(grep -vc '^[a-z_]*=' "$_St")" || _Bad=0
 t_assert_eq "0" "$_Bad" "zwei gleichzeitige Schreiber: jede Zeile ist key=value"
 t_assert_eq "1" "$(grep -c '^a=' "$_St")" "zwei gleichzeitige Schreiber: kein Schluessel doppelt"
 
+# ---- Statusdatei fuer alle lesbar --------------------------------------------
+# Der Dienst schreibt als root, die TUI liest als Bediener. mktemp legt 0600
+# an - in 0.3.2 sah die TUI deshalb nur "-" (gefunden auf dem Zielrechner).
+_Mode="$(stat -c %a "$_St" 2>/dev/null || stat -f %Lp "$_St" 2>/dev/null)"
+case "$_Mode" in
+    ?[4-7][4-7]) _Ok=ja ;;
+    *) _Ok=nein ;;
+esac
+t_assert_eq "ja" "$_Ok" "Statusdatei ist fuer Gruppe und andere lesbar (Modus $_Mode)"
+
 # ---- Herzschlag sieht chunks_done WAEHREND der Phase ---------------------------
 # Review-Fund: die Subshell startete vor dem Setzen von _ResultFile und meldete
 # fuer immer chunks_done=0. Langsames rsync fuer die Chunks, Herzschlag 1 s.

@@ -48,7 +48,7 @@
 #                main                           der Ablauf, und nur er
 # ---------------------------------------------------------------------------
 
-W2U_VERSION="0.3.2"
+W2U_VERSION="0.3.3"
 
 # ---------- Konfiguration (Zero-Touch: alles hier, keine Rueckfragen) ----------
 _JobCnt=0              # 0 = Auto-Messung (Spec 5.4)
@@ -294,6 +294,9 @@ w2u_status() {
     done
     [ "$_Try" -ge 100 ] || _Locked=1
     _Tmp="$(mktemp "${_StatusFile}.tmp.XXXXXX" 2>/dev/null)" || _Tmp="${_StatusFile}.tmp.$$.${BASHPID:-$RANDOM}"
+    # mktemp legt 0600 an. Der Dienst schreibt als root, die TUI liest als
+    # Bediener - ohne das sah sie nur "-" (0.3.2, auf dem Zielrechner gefunden).
+    chmod 0644 "$_Tmp" 2>/dev/null || true
     for _Pair in "$@"; do
         _Keys="${_Keys}${_Pair%%=*}|"
     done
