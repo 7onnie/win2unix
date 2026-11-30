@@ -45,6 +45,8 @@ t_assert_eq "Alt" "$(x_names)" "Muster mit Schraegstrich: dahinter wird nichts m
 printf '%s\n' '/Bilder' 'Alt' > "$_Ex"
 t_assert_eq "Alt" "$(x_names 0)" "verankertes '/Bilder' trifft tiefer nicht"
 t_assert_eq "Alt Bilder" "$(x_names 1)" "verankertes '/Bilder' trifft auf der obersten Ebene"
+printf '%s\n' '+ a**b' 'Alt' > "$_Ex"
+t_assert_eq "" "$(x_names)" "'**' vergleicht rsync mit dem ganzen Pfad: dahinter nichts ausgeschlossen"
 printf '%s\r\n' 'Alt' > "$_Ex"
 t_assert_eq "Alt" "$(x_names)" "CRLF-Zeilenende"
 printf '%s\n' 'Bilder/' > "$_Ex"

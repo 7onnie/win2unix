@@ -686,7 +686,7 @@ chmod 700 "$_Tmp/ro"
 mkdir -p "$_Tmp/dst-ex"
 printf '/Bild\n' > "$_Tmp/anker.txt"
 _Out="$(bash "$_Probe" "$_Root/pull.sh" "$_Tmp/state-ex" --rsync "$_Fake" --exclude-from "$_Tmp/anker.txt" rsync://10.0.0.1/e/Archiv "$_Tmp/dst-ex" 2>&1)"; _Rc=$?
-t_assert_rc 1 "$_Rc" "verankertes Muster + modul-relativer Praefix wird ABGELEHNT"
+t_assert_rc 3 "$_Rc" "verankertes Muster + modul-relativer Praefix wird ABGELEHNT (Exit 3)"
 t_assert_contains "$_Out" "VERANKERTE" "die Ablehnung benennt das Problem"
 t_assert_contains "$_Out" "OHNE fuehrenden Schraegstrich" "und nennt den ersten Ausweg"
 t_assert_contains "$_Out" "rsync://10.0.0.1/e" "und den zweiten: gegen die Modulwurzel laufen"

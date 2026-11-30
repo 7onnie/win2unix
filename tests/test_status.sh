@@ -151,10 +151,57 @@ _EtaKey=""
 _EtaT=()
 _EtaD=()
 w2u_eta_sample "parallel|100" 9000 40
+
+# Alles fertig, Phase laeuft noch (du, Zurueckbenennen): 0, nicht "stockt".
+_EtaKey=""
+_EtaT=()
+_EtaD=()
+w2u_eta_sample "parallel|10" 0 10
+w2u_eta_sample "parallel|10" 700 10
+t_assert_eq "0" "$_Eta" "alle Chunks fertig: Restzeit 0, nicht stockt"
+
+_EtaKey=""
+_EtaT=()
+_EtaD=()
+w2u_eta_sample "parallel|100" 9000 40
 w2u_eta_sample "neu-zuerst|7" 9930 1
 t_assert_eq "1" "${#_EtaT[@]}" "Phasenwechsel leert das Fenster"
 t_assert_eq "" "$_Eta" "nach Phasenwechsel: keine Schaetzung"
 w2u_eta_sample "neu-zuerst|7" 9960 0
 t_assert_eq "1" "${#_EtaT[@]}" "Zaehler faellt (neuer Lauf): Fenster neu"
+
+# ---- Herzschlag sieht chunks_done WAEHREND der Phase ---------------------------
+# Review-Fund: die Subshell startete vor dem Setzen von _ResultFile und meldete
+# fuer immer chunks_done=0. Langsames rsync fuer die Chunks, Herzschlag 1 s.
+cat > "$_TmpRoot/slow" <<EOF
+#!/bin/bash
+case " \$* " in
+    *" --files-from="*) sleep 2 ;;
+esac
+exec "$D_Bin" "\$@"
+EOF
+chmod +x "$_TmpRoot/slow"
+_Z="$_TmpRoot/z9"
+mkdir -p "$_Z"
+_St="$_TmpRoot/st9"
+W2U_HEARTBEAT_SECS=1 bash "$_Root/pull.sh" --rsync "$_TmpRoot/slow" --jobs 1 --status-file "$_St" "$D_Url/A/B/NAME" "$_Z" > "$_TmpRoot/out9" 2>&1 &
+_Pid=$!
+_Mid=""
+_W=0
+while kill -0 "$_Pid" 2>/dev/null && [ "$_W" -lt 120 ]; do
+    if [ "$(sval "$_St" phase)" = "parallel" ]; then
+        _D="$(sval "$_St" chunks_done)"
+        _T="$(sval "$_St" chunks_total)"
+        if [ -n "$_D" ] && [ -n "$_T" ] && [ "$_D" -gt 0 ] 2>/dev/null && [ "$_D" -lt "$_T" ]; then
+            _Mid="$_D/$_T"
+            break
+        fi
+    fi
+    sleep 0.5
+    _W=$((_W + 1))
+done
+wait "$_Pid"
+[ -n "$_Mid" ] && _Ok=ja || _Ok=nein
+t_assert_eq "ja" "$_Ok" "chunks_done steigt waehrend der parallelen Phase (gesehen: ${_Mid:-nie})"
 
 t_summary
