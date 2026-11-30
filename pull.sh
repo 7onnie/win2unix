@@ -813,6 +813,18 @@ w2u_run_chunk() {
         _Rc=0
         "$_RsyncBin" "${_Args[@]}" "${_ParSrc%/}/" "${_ParDst%/}/" > "$_LogDir/$_Name.$_Try.log" 2>&1 || _Rc=$?
         [ "$_Rc" -eq 0 ] && break
+        # Abbruch von aussen (Issue #14): rsync beendet sich auf SIGINT/SIGTERM
+        # mit rc 20, stirbt also nicht AM Signal - die Huelle haelt es sonst fuer
+        # einen gewoehnlichen Fehlschlag und wiederholt. 129/130/143: rsync
+        # selbst starb an HUP/INT/TERM. Keine Wiederholung, keine Ergebniszeile
+        # (der Chunk gilt als nicht uebertragen), und Exit 255 haelt xargs an:
+        # es liest danach keine weiteren Chunks. 137 (SIGKILL, z.B. OOM) zaehlt
+        # bewusst NICHT dazu - das soll wiederholt werden.
+        case "$_Rc" in
+            20|129|130|143)
+                exit 255
+                ;;
+        esac
         [ "$_Try" -lt "$_MaxRetry" ] && sleep $((_RetryPause * _Try))
         _Try=$((_Try + 1))
     done
