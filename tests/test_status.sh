@@ -102,4 +102,36 @@ _Kb="$(w2u_dst_kb)"
 [ -n "$_Kb" ] && [ "$_Kb" -ge 2000 ] && _Ok=ja || _Ok=nein
 t_assert_eq "ja" "$_Ok" "w2u_dst_kb misst durch einen Symlink am Ziel (bekam ${_Kb:-leer} KB)"
 
+# ---- Restzeit: Schaetzung aus einem gleitenden Fenster ----------------------
+# w2u_eta T_alt D_alt T_jetzt D_jetzt Gesamt -> Sekunden oder leer.
+t_assert_eq "600" "$(w2u_eta 0 0 600 10 20)" "10 Chunks in 600 s, 10 offen: 600 s"
+t_assert_eq "" "$(w2u_eta 0 5 600 5 20)" "kein Fortschritt im Fenster: keine Schaetzung"
+t_assert_eq "" "$(w2u_eta 600 5 600 6 20)" "keine Zeit vergangen: keine Schaetzung"
+t_assert_eq "0" "$(w2u_eta 0 0 600 20 20)" "alles fertig: 0"
+t_assert_eq "" "$(w2u_eta 0 0 600 3 '')" "Gesamtzahl unbekannt: keine Schaetzung"
+
+# w2u_eta_sample haelt das Fenster (60 min) in _EtaT/_EtaD und setzt _Eta.
+# Schaetzung erst, wenn das Fenster 10 min umspannt (Aufwaermen); ohne
+# Fortschritt ueber diese Spanne: "stockt".
+_EtaKey=""
+_EtaT=()
+_EtaD=()
+w2u_eta_sample "parallel|100" 1000 10
+t_assert_eq "" "$_Eta" "erste Probe: noch keine Schaetzung"
+w2u_eta_sample "parallel|100" 1300 16
+t_assert_eq "" "$_Eta" "Fenster erst 5 min: noch keine Schaetzung (Aufwaermen)"
+w2u_eta_sample "parallel|100" 1600 22
+t_assert_eq "3900" "$_Eta" "12 Chunks in 600 s, 78 offen: 3900 s"
+w2u_eta_sample "parallel|100" 9000 40
+t_assert_eq "1" "${#_EtaT[@]}" "Proben aelter als 60 min fallen heraus (nur die neue bleibt)"
+w2u_eta_sample "parallel|100" 9600 40
+t_assert_eq "stockt" "$_Eta" "10 min ohne Fortschritt: stockt"
+w2u_eta_sample "parallel|100" 9900 46
+t_assert_eq "8100" "$_Eta" "Fenster ab der aeltesten Probe: 6 Chunks in 900 s, 54 offen"
+w2u_eta_sample "neu-zuerst|7" 9930 1
+t_assert_eq "1" "${#_EtaT[@]}" "Phasenwechsel leert das Fenster"
+t_assert_eq "" "$_Eta" "nach Phasenwechsel: keine Schaetzung"
+w2u_eta_sample "neu-zuerst|7" 9960 0
+t_assert_eq "1" "${#_EtaT[@]}" "Zaehler faellt (neuer Lauf): Fenster neu"
+
 t_summary

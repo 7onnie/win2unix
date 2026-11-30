@@ -370,6 +370,31 @@ def _gb(kb: str) -> str:
         return ""
 
 
+ETA_PHASES = ("parallel", "neu-zuerst")
+
+
+def fmt_eta(secs) -> str:
+    """Restzeit grob, mit "~": Chunks sind ungleich gross."""
+    if secs == "stockt":
+        return "stockt"
+    try:
+        s = int(secs)
+    except (TypeError, ValueError):
+        return ""
+    if s < 0:
+        return ""
+    if s >= 100 * 86400:
+        return "> 99 T"
+    d, rest = divmod(s, 86400)
+    h, rest = divmod(rest, 3600)
+    m = rest // 60
+    if d:
+        return f"~{d} T {h} h" if h else f"~{d} T"
+    if h:
+        return f"~{h} h {m} min" if m else f"~{h} h"
+    return f"~{max(m, 1)} min"
+
+
 def job_state(name) -> dict:
     conf = read_job(name)
     st = read_kv(job_dir(name) / "status")
@@ -403,6 +428,13 @@ def job_state(name) -> dict:
         nt = st.get("new_total", "")
         progress = (f"neu {st.get('new_done', '0')}/{st.get('new_chunks', '?')} ({nt} Dat.)"
                     if nt else "")
+    eta = ""
+    if label == "läuft" and st.get("phase") in ETA_PHASES:
+        try:
+            if now - int(st.get("eta_at", "")) <= STALE_SECS // 2:
+                eta = fmt_eta(st.get("eta", ""))
+        except ValueError:
+            pass
     return {
         "name": name,
         "src": conf.get("SRC", ""),
@@ -422,6 +454,7 @@ def job_state(name) -> dict:
         "started": st.get("started", ""),
         "updated": st.get("updated", ""),
         "age": age,
+        "eta": eta,
     }
 
 
@@ -440,7 +473,8 @@ def short_src(url: str, width: int) -> str:
 # ---------------------------------------------------------------------------
 # TUI
 # ---------------------------------------------------------------------------
-COLS = [("NAME", 14), ("QUELLE", 30), ("STATUS", 20), ("PHASE", 11), ("FORTSCHRITT", 28), ("NEUSTARTS", 9)]
+COLS = [("NAME", 14), ("QUELLE", 26), ("STATUS", 18), ("PHASE", 11), ("FORTSCHRITT", 28),
+        ("REST", 10), ("NEUSTARTS", 9)]
 
 
 def render_rows(states: list, rates: dict) -> list:
@@ -449,8 +483,8 @@ def render_rows(states: list, rates: dict) -> list:
     for s in states:
         prog = " ".join(x for x in (s["progress"], s["gb"], rates.get(s["name"], "")) if x)
         label = s["label"] + (" ✓" if s["label"] == "erledigt" else "")
-        cells = [s["name"], short_src(s["src"], 30), label, s["phase"] or "–", prog or "–",
-                 s["restarts"]]
+        cells = [s["name"], short_src(s["src"], 26), label, s["phase"] or "–", prog or "–",
+                 s.get("eta") or "–", s["restarts"]]
         rows.append("  ".join(str(c)[:w].ljust(w) for c, (_, w) in zip(cells, COLS)))
     return rows
 

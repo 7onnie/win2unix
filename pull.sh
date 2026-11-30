@@ -298,11 +298,73 @@ w2u_status() {
 # 5 min die belegten KB am Ziel (du ist auf Millionen Dateien teuer). Laeuft als
 # Hintergrundprozess bis w2u_cleanup ihn beendet. So sieht die TUI auch in
 # langen Phasen (ein Sweep ueber Stunden), dass der Lauf lebt.
+#
+# Restzeit: aus einem gleitenden Fenster der letzten 60 Minuten, nicht aus dem
+# Schnitt seit Phasenbeginn. Nach einem Neustart rauschen die schon kopierten
+# Chunks in Sekunden durch (rsync ueberspringt sie); ein Gesamtschnitt waere
+# dann tagelang zu optimistisch. Chunks sind ungleich gross - die Schaetzung ist
+# grob und wird in der TUI mit "~" angezeigt. Nur im Vorlauf und in der
+# parallelen Phase; Sweep und Verify haben keinen Zaehler. Erst wenn das Fenster
+# 10 Minuten umspannt, gibt es eine Zahl; ohne Fortschritt ueber diese Spanne
+# "stockt" (ein riesiger Chunk kann das auch sein - die TUI sagt nur, was sie sieht).
+_EtaWindow=3600
+_EtaWarmup=600
+
+# w2u_eta T_alt D_alt T_jetzt D_jetzt Gesamt -> Sekunden bis fertig, oder leer.
+w2u_eta() {
+    local _TOld="$1" _DOld="$2" _TNow="$3" _DNow="$4" _Total="$5"
+    case "$_TOld$_DOld$_TNow$_DNow$_Total" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    [ -n "$_Total" ] && [ -n "$_DNow" ] || return 0
+    if [ "$_DNow" -ge "$_Total" ]; then
+        echo 0
+        return 0
+    fi
+    [ "$_TNow" -gt "$_TOld" ] || return 0
+    [ "$_DNow" -gt "$_DOld" ] || return 0
+    echo $(( (_Total - _DNow) * (_TNow - _TOld) / (_DNow - _DOld) ))
+}
+
+# w2u_eta_sample SCHLUESSEL ZEIT ERLEDIGT. Fenster in _EtaT/_EtaD; _Eta ist danach
+# die Schaetzung oder leer. Der Schluessel ist "phase|gesamt": wechselt er oder
+# faellt der Zaehler, beginnt das Fenster neu.
+w2u_eta_sample() {
+    local _Key="$1" _Now="$2" _Done="$3" _I _Total _Last
+    _Eta=""
+    _Total="${_Key##*|}"
+    _Last=$(( ${#_EtaD[@]} - 1 ))
+    if [ "$_Key" != "$_EtaKey" ] || { [ "$_Last" -ge 0 ] && [ "$_Done" -lt "${_EtaD[$_Last]}" ]; }; then
+        _EtaKey="$_Key"
+        _EtaT=()
+        _EtaD=()
+    fi
+    _EtaT[${#_EtaT[@]}]="$_Now"
+    _EtaD[${#_EtaD[@]}]="$_Done"
+    _I=0
+    while [ "$_I" -lt "${#_EtaT[@]}" ] && [ $((_Now - _EtaT[_I])) -gt "$_EtaWindow" ]; do
+        _I=$((_I + 1))
+    done
+    if [ "$_I" -gt 0 ]; then
+        _EtaT=( "${_EtaT[@]:$_I}" )
+        _EtaD=( "${_EtaD[@]:$_I}" )
+    fi
+    [ $((_Now - _EtaT[0])) -ge "$_EtaWarmup" ] || return 0
+    if [ "$_Done" -le "${_EtaD[0]}" ]; then
+        _Eta="stockt"
+        return 0
+    fi
+    _Eta="$(w2u_eta "${_EtaT[0]}" "${_EtaD[0]}" "$_Now" "$_Done" "$_Total")"
+}
+
 w2u_heartbeat_start() {
     [ -n "$_StatusFile" ] || return 0
     (
         set +e
         _Tick=0
+        _EtaKey=""
+        _EtaT=()
+        _EtaD=()
         while sleep 30; do
             # $$ ist im Subshell der Hauptprozess. Ist er tot (kill -9), darf
             # der Herzschlag nicht weiter "lebt" melden.
@@ -314,10 +376,26 @@ w2u_heartbeat_start() {
             fi
             # Vorlauf "neue Dateien zuerst": eigene Ergebnisdatei, eigener Zaehler.
             _NewDone="$(grep -c . "$_TmpDir/results.newfirst" 2>/dev/null)" || _NewDone=""
+            # Phase und Gesamtzahl setzt der Hauptprozess NACH dem Start dieser
+            # Subshell - sie stehen nur in der Statusdatei.
+            _HbPhase="$(sed -n 's/^phase=//p' "$_StatusFile" 2>/dev/null | tail -n 1)"
+            _Eta=""
+            case "$_HbPhase" in
+                parallel)
+                    _HbTotal="$(sed -n 's/^chunks_total=//p' "$_StatusFile" 2>/dev/null | tail -n 1)"
+                    w2u_eta_sample "parallel|$_HbTotal" "$(date +%s)" "${_Done:-0}"
+                    ;;
+                neu-zuerst)
+                    _HbTotal="$(sed -n 's/^new_chunks=//p' "$_StatusFile" 2>/dev/null | tail -n 1)"
+                    w2u_eta_sample "neu-zuerst|$_HbTotal" "$(date +%s)" "${_NewDone:-0}"
+                    ;;
+            esac
             if [ $((_Tick % 10)) -eq 0 ]; then
-                w2u_status "chunks_done=${_Done:-0}" "new_done=${_NewDone:-0}" "kb_dst=$(w2u_dst_kb)"
+                w2u_status "chunks_done=${_Done:-0}" "new_done=${_NewDone:-0}" \
+                    "eta=$_Eta" "eta_at=$(date +%s)" "kb_dst=$(w2u_dst_kb)"
             else
-                w2u_status "chunks_done=${_Done:-0}" "new_done=${_NewDone:-0}"
+                w2u_status "chunks_done=${_Done:-0}" "new_done=${_NewDone:-0}" \
+                    "eta=$_Eta" "eta_at=$(date +%s)"
             fi
         done
     ) &
@@ -3122,7 +3200,8 @@ main() {
         : > "$_StatusFile" 2>/dev/null || w2u_die "Statusdatei nicht schreibbar: $_StatusFile"
         _StatusReady=1
         w2u_status "phase=preflight" "pid=$$" "started=$(date +%s)" "src=$_SrcUrl" "dst=$_DstRoot" \
-            "result=" "message=" "report=" "chunks_total=0" "chunks_done=0" "kb_dst=" "parallel="
+            "result=" "message=" "report=" "chunks_total=0" "chunks_done=0" "kb_dst=" "parallel=" \
+            "eta=" "eta_at="
     fi
 
     # $_TmpDir kommt aus mktemp -d und liegt damit auf einem LOKALEN
