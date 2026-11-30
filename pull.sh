@@ -552,6 +552,89 @@ w2u_remote_list() {
 # ein Arbeitspaket und liesse den gesamten Unterbaum still aus der Arbeitsliste
 # fallen. Genau der Fehler, gegen den Task 3 gehaertet wurde. Eine Umleitung
 # erzeugt keine Subshell, das exit aus w2u_die beendet damit den ganzen Lauf.
+# Issue #5: Ausschluesse schon in der Zerlegung. Sonst steigt sie in
+# ausgeschlossene Ordner hinab, und ein unlesbarer Altbestand, den die Worker
+# ohnehin nie anfassen, beendet per w2u_die den ganzen Lauf.
+#
+# Nachgebildet wird rsyncs Regel "die erste passende Regel gewinnt", Ebene fuer
+# Ebene - genau so, wie rsync beim Hinabsteigen jeden Pfadteil prueft. Sicher
+# nachbildbar sind Muster OHNE inneren Schraegstrich (rsync vergleicht sie mit
+# jedem einzelnen Pfadteil), mit "- "/"+ ", Ordner-Suffix "/" und - nur auf der
+# obersten Ebene - fuehrendem "/". Alles andere (Muster mit "/", Modifikatoren
+# wie "-!", Backslash-Escapes) ist "unbekannt": erreicht die Pruefung eine
+# solche Regel, bevor etwas gepasst hat, wird NICHT ausgeschlossen. Die
+# Zerlegung listet dann eben mehr, wie bisher. "!" leert die Liste wie bei
+# rsync. Sicherheitsnetz in jedem Fall: der Sweep laeuft mit dem echten Filter
+# ueber den ganzen Baum.
+_DecRPat=()
+_DecRKind=()     # ex | in | unk
+_DecRDir=()      # 1 = nur Ordner
+_DecRTop=()      # 1 = verankert, nur oberste Ebene
+w2u_decomp_excl_load() {
+    local _File="$1" _Line _Pat _Kind _Dir _Top
+    _DecRPat=()
+    _DecRKind=()
+    _DecRDir=()
+    _DecRTop=()
+    [ -n "$_File" ] && [ -r "$_File" ] || return 0
+    while IFS= read -r _Line || [ -n "$_Line" ]; do
+        _Line="${_Line%$'\r'}"
+        case "$_Line" in
+            ''|'#'*|';'*) continue ;;
+            '!')
+                _DecRPat=()
+                _DecRKind=()
+                _DecRDir=()
+                _DecRTop=()
+                continue
+                ;;
+        esac
+        _Kind=ex
+        _Pat="$_Line"
+        case "$_Pat" in
+            '- '*) _Pat="${_Pat#- }" ;;
+            '+ '*) _Pat="${_Pat#+ }"; _Kind=in ;;
+            '+'*|'-'*|'!'*) _Kind=unk ;;
+        esac
+        _Dir=0
+        _Top=0
+        case "$_Pat" in
+            */) _Pat="${_Pat%/}"; _Dir=1 ;;
+        esac
+        case "$_Pat" in
+            /*) _Pat="${_Pat#/}"; _Top=1 ;;
+        esac
+        case "$_Pat" in
+            ''|*/*|*\\*) _Kind=unk ;;
+        esac
+        _DecRPat[${#_DecRPat[@]}]="$_Pat"
+        _DecRKind[${#_DecRKind[@]}]="$_Kind"
+        _DecRDir[${#_DecRDir[@]}]="$_Dir"
+        _DecRTop[${#_DecRTop[@]}]="$_Top"
+    done < "$_File"
+    return 0
+}
+
+# w2u_decomp_excluded NAME TYP(d|f) OBERSTE(1|0) -> rc 0 = sicher ausgeschlossen.
+w2u_decomp_excluded() {
+    local _Name="$1" _Type="$2" _AtTop="$3" _I=0
+    while [ "$_I" -lt "${#_DecRPat[@]}" ]; do
+        [ "${_DecRKind[$_I]}" = "unk" ] && return 1
+        if { [ "${_DecRDir[$_I]}" -eq 0 ] || [ "$_Type" = "d" ]; } \
+           && { [ "${_DecRTop[$_I]}" -eq 0 ] || [ "$_AtTop" -eq 1 ]; }; then
+            # shellcheck disable=SC2254
+            case "$_Name" in
+                ${_DecRPat[$_I]})
+                    [ "${_DecRKind[$_I]}" = "ex" ] && return 0
+                    return 1
+                    ;;
+            esac
+        fi
+        _I=$((_I + 1))
+    done
+    return 1
+}
+
 w2u_decompose() {
     local _Base="$1" _Threshold="$2" _OutFile="$3"
     [ -n "$_TmpDir" ] || w2u_die "w2u_decompose ohne gesetztes _TmpDir aufgerufen"
@@ -568,6 +651,10 @@ w2u_decompose() {
     : > "$_OutFile"
     printf '\n' > "$_Cur"          # eine leere Zeile = die Wurzel selbst
     local _CurCnt=1
+    w2u_decomp_excl_load "$_ExcludeFrom"
+    if [ "${#_DecRPat[@]}" -gt 0 ]; then
+        w2u_log "Zerlegung beachtet die Ausschluesse aus $_ExcludeFrom (${#_DecRPat[@]} Regeln)"
+    fi
 
     while : ; do
         local _WorkCnt
@@ -578,15 +665,23 @@ w2u_decompose() {
         fi
 
         : > "$_Next"
-        local _AnyDir=0 _Rel _Type _Name _Path _EntryCnt
+        local _AnyDir=0 _Rel _Type _Name _Path _EntryCnt _AtTop
         while IFS= read -r _Rel; do
             # "< /dev/null": stdin dieser Schleife ist $_Cur. Ohne die Umleitung
             # erbte rsync diesen Deskriptor und koennte Verzeichniszeilen
             # wegfressen - dieselbe Klasse Fehler, vor der der Skriptkopf warnt.
             w2u_remote_list "$_Base" "$_Rel" > "$_ListFile" < /dev/null
+            _AtTop=0
+            [ -n "$_Rel" ] || _AtTop=1
             _EntryCnt=0
             while IFS="$_Tab" read -r _Type _Name; do
                 [ -n "$_Name" ] || continue
+                # Ausgeschlossenes zaehlt nicht mit: ein Ordner, in dem NUR
+                # Ausgeschlossenes liegt, wird so selbst ein Arbeitspaket
+                # (der Worker legt ihn an, mit demselben Filter).
+                if [ "${#_DecRPat[@]}" -gt 0 ] && w2u_decomp_excluded "$_Name" "$_Type" "$_AtTop"; then
+                    continue
+                fi
                 _EntryCnt=$((_EntryCnt + 1))
                 if [ -n "$_Rel" ]; then
                     _Path="$_Rel/$_Name"
