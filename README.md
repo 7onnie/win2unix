@@ -10,6 +10,20 @@ haben.
 
 ## Auf dem Windows-Rechner
 
+**Mit Internet (empfohlen):** PowerShell **als Administrator** öffnen (Startmenü → „PowerShell“
+rechts anklicken → „Als Administrator ausführen“) und diese eine Zeile einfügen:
+
+```powershell
+[Net.ServicePointManager]::SecurityProtocol='Tls12'; irm https://raw.githubusercontent.com/7onnie/win2unix/main/windows/install.ps1 | iex
+```
+
+Das lädt den aktuellen Stand nach `C:\win2unix` und startet `START-RSYNC-SERVER.cmd`. Am Ende
+stehen IP-Adresse und der fertige `w2u add`-Befehl für den Linux-Rechner im Fenster. Läuft der
+Server schon, wird nichts ersetzt. Neu installieren: erst `C:\win2unix\STOP-RSYNC-SERVER.cmd`,
+dann die Zeile erneut.
+
+**Ohne Internet:**
+
 1. Den Ordner `windows/` auf die Windows-Kiste kopieren (USB-Stick oder Netzwerkfreigabe) und
    dort auf eine **lokale Festplatte** legen, z. B. `C:\win2unix\`. Direkt von einer Freigabe
    gestartet findet das Skript seine eigenen Dateien nicht.

@@ -48,4 +48,22 @@ for _F in START-RSYNC-SERVER.cmd STOP-RSYNC-SERVER.cmd; do
     t_assert_eq "$_Lines" "$_Crlf" "$_F: alle Zeilen mit CRLF"
 done
 
+# Einzeiler-Installation (install.ps1): laeuft per "irm | iex" - ein "exit"
+# schloesse das Fenster des Anwenders, Nicht-ASCII kaeme verstuemmelt an.
+_Ps="$_Root/windows/install.ps1"
+[ -f "$_Ps" ] && _Has=ja || _Has=nein
+t_assert_eq "ja" "$_Has" "windows/install.ps1 vorhanden"
+LC_ALL=C grep -q '[^ -~[:space:]]' "$_Ps" && _Asc=nein || _Asc=ja
+t_assert_eq "ja" "$_Asc" "install.ps1 ist reines ASCII"
+grep -v '^\s*#' "$_Ps" | grep -qiw 'exit' && _Ex=ja || _Ex=nein
+t_assert_eq "nein" "$_Ex" "install.ps1 benutzt kein exit (wuerde unter iex das Fenster schliessen)"
+grep -q 'archive/refs/heads/main.zip' "$_Ps" && _Has=ja || _Has=nein
+t_assert_eq "ja" "$_Has" "install.ps1 laedt das main-ZIP"
+grep -q 'START-RSYNC-SERVER.cmd`" elevated' "$_Ps" && _Has=ja || _Has=nein
+t_assert_eq "ja" "$_Has" "install.ps1 startet START mit 'elevated' (kein zweites UAC-Fenster)"
+grep -q 'w2u add NAME --ip !_HintIp!' "$_Root/windows/START-RSYNC-SERVER.cmd" && _Has=ja || _Has=nein
+t_assert_eq "ja" "$_Has" "START zeigt den fertigen w2u-add-Befehl"
+grep -q "irm https://raw.githubusercontent.com/7onnie/win2unix/main/windows/install.ps1 | iex" "$_Root/README.md" && _Has=ja || _Has=nein
+t_assert_eq "ja" "$_Has" "README nennt den Einzeiler"
+
 t_summary
