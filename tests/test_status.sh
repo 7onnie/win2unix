@@ -152,6 +152,17 @@ _EtaT=()
 _EtaD=()
 w2u_eta_sample "parallel|100" 9000 40
 
+# Waehrend des Listings im Vorlauf ist die Gesamtzahl noch unbekannt: keine
+# Schaetzung, NICHT "stockt" (gefunden auf dem Zielrechner).
+_EtaKey=""
+_EtaT=()
+_EtaD=()
+w2u_eta_sample "neu-zuerst|" 0 0
+w2u_eta_sample "neu-zuerst|" 700 0
+t_assert_eq "" "$_Eta" "Gesamtzahl unbekannt (Listing laeuft): keine Schaetzung statt stockt"
+w2u_eta_sample "neu-zuerst|0" 1400 0
+t_assert_eq "" "$_Eta" "Gesamtzahl 0: keine Schaetzung"
+
 # Alles fertig, Phase laeuft noch (du, Zurueckbenennen): 0, nicht "stockt".
 _EtaKey=""
 _EtaT=()

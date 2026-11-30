@@ -334,6 +334,10 @@ class TestState(Base):
         (self.jd / "runs").write_text("fail_streak=3\ngiven_up=1\n")
         self.assertEqual(self.label(), "aufgegeben")
 
+    def test_progress_while_listing(self):
+        self.st(phase="neu-zuerst", updated=1)
+        self.assertEqual(self.w2u.job_state("j1")["progress"], "liste Quelle …")
+
     def test_progress_fields(self):
         self.st(phase="parallel", chunks_total=10, chunks_done=4, kb_dst=2097152,
                 updated=1, message="x")
