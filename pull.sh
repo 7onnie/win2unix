@@ -48,7 +48,7 @@
 #                main                           der Ablauf, und nur er
 # ---------------------------------------------------------------------------
 
-W2U_VERSION="0.3.3"
+W2U_VERSION="0.3.4"
 
 # ---------- Konfiguration (Zero-Touch: alles hier, keine Rueckfragen) ----------
 _JobCnt=0              # 0 = Auto-Messung (Spec 5.4)
@@ -79,6 +79,9 @@ _ProbeMinKb=1024       # ... ebenso Runden, die weniger als so viel ans Ziel bri
                        # Eine Runde ueber bereits vorhandene Daten uebertraegt null
                        # Bytes; ein Durchsatz daraus waere reines Rauschen.
 _ThresholdFactor=4     # SCHWELLE = _ThresholdFactor * _PMax (Spec 5.3)
+_ByteChunkFactor=16    # Byte-Zerlegung (#17): Zielgroesse = Gesamt / (Faktor * _PMax)
+_ByteChunkMin=104857600  # ... aber mindestens 100 MB je Chunk
+_ByteChunkLines=5000   # ... und hoechstens so viele Eintraege je Chunk
 _MaxItems=200000       # Notbremse gegen explodierende Ebenen
 _RsyncBin=""           # leer = automatisch suchen
 _LogDir=""             # leer = unter dem Zielverzeichnis anlegen
@@ -847,6 +850,120 @@ w2u_chunk() {
     # w2u_report FAIL ("Ergebniszeilen ohne bekannte Chunkliste"), nie PASS.
     _ChunkListFile="$_ListOut"
     w2u_log "$_Total Arbeitspakete, $_Size je Chunk, $(grep -c . "$_ListOut") Chunks"
+}
+
+# Issue #17: Zerlegung nach Bytes. Die Zeilen-Zerlegung (w2u_chunk) kennt keine
+# Groessen: wenige riesige Ordner ergaben im Ernstfall 29 Chunks zu je 4
+# Ordnern, und am Ende lief eine Stunde lang ein einziger rsync. Liegt das
+# Listing des Vorlaufs "neu zuerst" vor (rsync -r --list-only der ganzen Quelle
+# mit Groessen, mit denselben Ausschluessen), wird
+#  1. jedes Arbeitspaket, das groesser ist als die Zielgroesse T, durch seine
+#     Kinder ersetzt - so tief wie noetig, bis alles <= T ist oder eine Datei;
+#  2. nach Bytes gepackt: Chunks bis T Bytes und _ByteChunkLines Eintraege,
+#     groesste zuerst (sie starten frueh, statt den Schluss zu bilden). Die
+#     ersten Chunks dienen der Auto-Messung und sind deshalb mittelgross statt
+#     die groessten - eine Messrunde auf den groessten dauerte sonst ewig.
+# Abdeckung: --files-from mit einem Ordner holt ihn rekursiv; ein Ordner,
+# ersetzt durch ALLE seine Kinder (auch leere Unterordner), deckt dasselbe ab.
+# Was das Listing nicht kennt (seither entstanden), bleibt im ungeteilten
+# Paket - oder holt der Sweep, der mit dem echten Filter ueber alles laeuft.
+# Arbeitspakete, die im Listing fehlen, bleiben als eigene Pakete erhalten.
+# rc 1 = kein brauchbares Listing: der Aufrufer nimmt w2u_chunk.
+w2u_chunk_bytes() {
+    local _WorkFile="$1" _Listing="$2" _ChunkDir="$3" _ListOut="$4" _Sized="$_TmpDir/sized.pkg" _Rc=0 _Info
+    [ -s "$_Listing" ] || return 1
+    _Info="$(awk -v _WorkF="$_WorkFile" -v _Fac="$_ByteChunkFactor" -v _PMax="$_PMax" \
+                 -v _Min="$_ByteChunkMin" -v _Out="$_Sized" '
+        function nm(   n) {
+            n = $0
+            sub(/^[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ /, "", n)
+            if (substr($1, 1, 1) == "l") sub(/ -> .*$/, "", n)
+            return n
+        }
+        function sz(   v) { v = $2; gsub(/[^0-9]/, "", v); return v + 0 }
+        function parent(p,   i) { i = match(p, /\/[^\/]*$/); return i ? substr(p, 1, i - 1) : "" }
+        BEGIN {
+            while ((getline _L < _WorkF) > 0) if (_L != "") inW[_L] = 1
+            close(_WorkF)
+        }
+        # Durchgang 1: Groesse je Ordner (Summe aller Dateien darunter).
+        FNR == NR {
+            t = substr($1, 1, 1); n = nm()
+            if (n == "." || n == "") next
+            if (t == "d") { isDir[n] = 1; next }
+            v = (t == "-") ? sz() : 0
+            total += v
+            q = parent(n)
+            while (q != "") { dsz[q] += v; q = parent(q) }
+            next
+        }
+        FNR == 1 {
+            if (total <= 0) exit 3
+            T = total / (_Fac * _PMax)
+            if (T < _Min) T = _Min
+        }
+        # Durchgang 2: Pakete auswaehlen.
+        {
+            t = substr($1, 1, 1); n = nm()
+            if (n == "." || n == "") next
+            # naechstes Arbeitspaket ueber (oder gleich) n
+            w = n
+            while (w != "" && !(w in inW)) w = parent(w)
+            if (w == "") next
+            v = (t == "d") ? dsz[n] + 0 : (t == "-" ? sz() : 0)
+            split_n = (t == "d" && dsz[n] > T)
+            if (w == n) {
+                seen[w] = 1
+                if (!split_n) print v "\t" n > _Out
+                next
+            }
+            # alle Ordner von w bis zum Elternordner von n muessen zerlegt sein
+            q = parent(n); ok = 1
+            while (1) { if (!(dsz[q] > T)) { ok = 0; break } ; if (q == w) break; q = parent(q) }
+            if (ok && !split_n) print v "\t" n > _Out
+        }
+        END {
+            if (total <= 0) exit 3
+            for (w in inW) if (!(w in seen)) print 0 "\t" w > _Out
+            # %.0f statt %d: mawk kappt %d bei 2^31 - Terabytes waeren 2 GB.
+            printf "%.0f %.0f\n", total, T
+        }
+    ' "$_Listing" "$_Listing")" || _Rc=$?
+    if [ "$_Rc" -ne 0 ] || [ ! -s "$_Sized" ]; then
+        return 1
+    fi
+    rm -f "$_ChunkDir"/chunk.*
+    # Groesste zuerst; die ersten 2*(2+4+8) Chunks (die Messrunden) mittelgross.
+    sort -t "$(printf '\t')" -k1,1nr "$_Sized" | awk -F '\t' -v _T="${_Info#* }" -v _Max="$_ByteChunkLines" \
+        -v _Dir="$_ChunkDir" -v _Pre="${_SrcPrefix:+$_SrcPrefix/}" -v _Probe=28 '
+        function close_chunk() { if (cn > 0) { nC++; lines[nC] = buf; bytes[nC] = cb }; buf = ""; cn = 0; cb = 0 }
+        {
+            p = $0; sub(/^[^\t]*\t/, "", p)
+            buf = buf _Pre p "\n"; cn++; cb += $1
+            if (cb >= _T || cn >= _Max) close_chunk()
+        }
+        END {
+            close_chunk()
+            # Reihenfolge: Messrunden aus der Mitte (nach Groesse sortiert ist
+            # 1..nC absteigend), dann der Rest absteigend.
+            k = 0
+            if (nC > 2 * _Probe) {
+                m = int(nC / 2) - int(_Probe / 2)
+                for (i = m; i < m + _Probe; i++) { ord[++k] = i; used[i] = 1 }
+            }
+            for (i = 1; i <= nC; i++) if (!(i in used)) ord[++k] = i
+            for (j = 1; j <= k; j++) {
+                f = sprintf("%s/chunk.b%06d", _Dir, j)
+                printf "%s", lines[ord[j]] > f
+                close(f)
+                print f
+            }
+        }
+    ' > "$_ListOut" || return 1
+    [ -s "$_ListOut" ] || return 1
+    _ChunkListFile="$_ListOut"
+    w2u_log "Zerlegung nach Bytes: $(grep -c . "$_Sized") Pakete, $(grep -c . "$_ListOut") Chunks zu etwa $(( ${_Info#* } / 1048576 )) MB (gesamt $(( ${_Info% *} / 1048576 )) MB)"
+    return 0
 }
 
 # Uebertraegt einen Chunk (Spec 5.5), mit Retry bis Exit 0 oder _MaxRetry.
@@ -3636,7 +3753,9 @@ main() {
             w2u_newfirst
         fi
         mkdir -p "$_TmpDir/chunks"
-        w2u_chunk "$_TmpDir/work.par" "$_TmpDir/chunks" "$_PMax" "$_TmpDir/chunks.list"
+        if ! w2u_chunk_bytes "$_TmpDir/work" "$_TmpDir/newfirst.listing" "$_TmpDir/chunks" "$_TmpDir/chunks.list"; then
+            w2u_chunk "$_TmpDir/work.par" "$_TmpDir/chunks" "$_PMax" "$_TmpDir/chunks.list"
+        fi
         w2u_status "phase=parallel" "chunks_total=$(grep -c . "$_TmpDir/chunks.list" || true)" "chunks_done=0"
         w2u_log "parallele Phase: $_ParSrc/ -> $_ParDst/ (Praefix '${_SrcPrefix:-<keiner>}')"
         # Zwei Messpunkte um die ganze Phase. Sie kosten je ein "du -sk" (dieselbe
