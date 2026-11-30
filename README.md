@@ -190,6 +190,18 @@ w2u list
 w2u stop briefe ; w2u start briefe    # Stop bleibt auch nach Reboot gestoppt
 ```
 
+**Ordner oder nur Inhalt – wie bei rsync der Schrägstrich am Ende:**
+
+| Quellpfad | Ziel | Ergebnis |
+|---|---|---|
+| `F:\Daten\Bilder` | `/opt/data/files` | `/opt/data/files/Bilder` |
+| `F:\Daten\Bilder\` | `/opt/data/files/BRIEFE` | Inhalt von `Bilder` in `/opt/data/files/BRIEFE` |
+
+- Mit `\` am Ende muss das Ziel leer sein oder noch nicht existieren. Sonst lägen dort fremde
+  Dateien, und die Prüfung könnte nie PASS melden.
+- Fehlende Ordner auf dem Weg zum Ziel legt der Dienst an (Besitzer wie eingetragen).
+- Beides läuft parallel.
+
 - **Besitzer:** rsync setzt `BENUTZER:GRUPPE` beim Schreiben (`--chown`), nach dem PASS folgt
   `chown -R` als Abschluss.
 - **Neue Dateien zuerst:** Vorgabe 365 Tage (`--neu-zuerst`). Was in diesem Zeitraum geändert
@@ -200,7 +212,8 @@ w2u stop briefe ; w2u start briefe    # Stop bleibt auch nach Reboot gestoppt
   die letzte Stunde und die letzten 10 Minuten, angezeigt wird die längere Zeit. So zieht der
   schnelle Durchlauf schon kopierter Chunks nach einem Neustart die Zahl nicht ins Optimistische.
   - In den ersten 10 Minuten nach einem Start steht noch nichts da.
-  - `neu ~3 h` gilt nur für den Vorlauf „neue Dateien zuerst“. Danach kommt die Hauptphase.
+  - Format `TT:HH:MM` (Tage:Stunden:Minuten), `00:02:20` = 2 h 20 min.
+  - `neu 00:03:00` gilt nur für den Vorlauf „neue Dateien zuerst“. Danach kommt die Hauptphase.
   - Die Zahl gilt bis zum Ende der parallelen Phase. Sweep und Prüfung kommen obendrauf und
     zeigen keine Restzeit.
   - „stockt“ heißt: 10 Minuten lang kein Chunk fertig. Ein einzelner riesiger Ordner kann

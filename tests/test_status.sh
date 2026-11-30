@@ -170,6 +170,24 @@ t_assert_eq "" "$_Eta" "nach Phasenwechsel: keine Schaetzung"
 w2u_eta_sample "neu-zuerst|7" 9960 0
 t_assert_eq "1" "${#_EtaT[@]}" "Zaehler faellt (neuer Lauf): Fenster neu"
 
+# ---- Zwei Schreiber gleichzeitig (Hauptprozess + Herzschlag) -----------------
+# Gefunden ueber einen wackelnden Test: unter bash 3.2 (macOS) fehlt BASHPID,
+# beide Schreiber benutzten dieselbe Zwischendatei, heraus kam
+# "parallelphase=parallel". Dazu verlor das Lesen-Aendern-Schreiben Schluessel.
+_St="$_TmpRoot/race"
+: > "$_St"
+_RaceOut="$(/bin/bash -c '
+    W2U_LIB_ONLY=1 . "$1"
+    _StatusFile="$2"
+    ( _I=0; while [ "$_I" -lt 150 ]; do w2u_status "a=$_I" "x=1"; _I=$((_I + 1)); done ) &
+    ( _I=0; while [ "$_I" -lt 150 ]; do w2u_status "b=$_I" "y=1"; _I=$((_I + 1)); done ) &
+    wait
+' _ "$_Root/pull.sh" "$_St" 2>&1)"
+t_assert_eq "149 149 1 1" "$(sval "$_St" a) $(sval "$_St" b) $(sval "$_St" x) $(sval "$_St" y)" "zwei gleichzeitige Schreiber: kein Schluessel geht verloren"
+_Bad="$(grep -vc '^[a-z_]*=' "$_St")" || _Bad=0
+t_assert_eq "0" "$_Bad" "zwei gleichzeitige Schreiber: jede Zeile ist key=value"
+t_assert_eq "1" "$(grep -c '^a=' "$_St")" "zwei gleichzeitige Schreiber: kein Schluessel doppelt"
+
 # ---- Herzschlag sieht chunks_done WAEHREND der Phase ---------------------------
 # Review-Fund: die Subshell startete vor dem Setzen von _ResultFile und meldete
 # fuer immer chunks_done=0. Langsames rsync fuer die Chunks, Herzschlag 1 s.
@@ -203,5 +221,10 @@ done
 wait "$_Pid"
 [ -n "$_Mid" ] && _Ok=ja || _Ok=nein
 t_assert_eq "ja" "$_Ok" "chunks_done steigt waehrend der parallelen Phase (gesehen: ${_Mid:-nie})"
+if [ "$_Ok" = "nein" ]; then
+    echo "--- Diagnose: Status und Ausgabe ---" >&2
+    cat "$_St" >&2
+    tail -n 15 "$_TmpRoot/out9" >&2
+fi
 
 t_summary

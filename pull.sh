@@ -48,7 +48,7 @@
 #                main                           der Ablauf, und nur er
 # ---------------------------------------------------------------------------
 
-W2U_VERSION="0.3.1"
+W2U_VERSION="0.3.2"
 
 # ---------- Konfiguration (Zero-Touch: alles hier, keine Rueckfragen) ----------
 _JobCnt=0              # 0 = Auto-Messung (Spec 5.4)
@@ -92,6 +92,8 @@ _DoChecksum=0
 _SrcUrl=""
 _DstDir=""
 _DstRoot=""
+_TgtName=""           # --name: Zielname statt des Quellnamens (<ziel>/NAME)
+_MkDst=0              # --anlegen: fehlendes Zielverzeichnis samt Eltern anlegen
 # ---- Modulwurzel, Praefix und die Pfade der PARALLELEN Phase ----------------
 # GEMESSEN (Controller-Nachmessung, Task 9): "--files-from" funktioniert gegen
 # einen rsync-Daemon AUSSCHLIESSLICH, wenn die Quelle die MODULWURZEL ist. Mit
@@ -224,6 +226,9 @@ Optionen:
   --dry-run           nur zeigen, was passieren wuerde
   --chown U:G         Besitzer beim Schreiben, nach PASS chown -R (nur root, GNU rsync)
   --neu-zuerst TAGE   Dateien der letzten TAGE Tage zuerst (0 = aus)
+  --name NAME         Ziel <zielverzeichnis>/NAME statt <ordnername> (Inhalt der
+                      Quelle in einen anders benannten Ordner, weiter parallel)
+  --anlegen           fehlendes Zielverzeichnis samt Eltern anlegen
   --status-file PFAD  Phase/Fortschritt/Urteil als key=value
   Exit: 0 PASS, 1 FAIL oder Abbruch (erneut versuchen), 3 Einrichtungsfehler
   --version
@@ -269,7 +274,26 @@ w2u_parse_listing() {
 # Testhaken: W2U_STATUS_TRACE bekommt jeden Phasenwechsel angehaengt.
 w2u_status() {
     [ -n "$_StatusFile" ] || return 0
-    local _Tmp="${_StatusFile}.tmp.$$.${BASHPID:-0}" _Pair _Keys="|" _Line _Key
+    local _Tmp _Pair _Keys="|" _Line _Key _Lk="${_StatusFile}.lk" _Try=0 _Locked=0
+    # Herzschlag und Hauptprozess schreiben gleichzeitig. Ohne Sperre verliert
+    # das Lesen-Aendern-Schreiben Schluessel; ohne eigene Zwischendatei (bash
+    # 3.2 kennt kein BASHPID, beide hiessen ".tmp.$$.0") vermischen sich die
+    # Zeilen ("parallelphase=parallel"). mkdir ist die atomare Sperre, die bash
+    # 3.2 auf BSD und GNU hat. Eine Sperre aelter als 1 min gilt als verwaist
+    # (Schreiber per kill -9 gestorben); nach 5 s ohne Sperre wird trotzdem
+    # geschrieben - die Statusdatei ist Anzeige, kein Beweis.
+    while ! mkdir "$_Lk" 2>/dev/null; do
+        _Try=$((_Try + 1))
+        if [ "$_Try" -ge 100 ]; then
+            break
+        fi
+        if [ "$_Try" -eq 50 ] && [ -n "$(find "$_Lk" -maxdepth 0 -mmin +0 2>/dev/null)" ]; then
+            rmdir "$_Lk" 2>/dev/null || true
+        fi
+        sleep 0.05 2>/dev/null || sleep 1
+    done
+    [ "$_Try" -ge 100 ] || _Locked=1
+    _Tmp="$(mktemp "${_StatusFile}.tmp.XXXXXX" 2>/dev/null)" || _Tmp="${_StatusFile}.tmp.$$.${BASHPID:-$RANDOM}"
     for _Pair in "$@"; do
         _Keys="${_Keys}${_Pair%%=*}|"
     done
@@ -291,6 +315,9 @@ w2u_status() {
         printf 'updated=%s\n' "$(date +%s)"
     } > "$_Tmp" 2>/dev/null && mv -f "$_Tmp" "$_StatusFile" 2>/dev/null
     rm -f "$_Tmp" 2>/dev/null
+    if [ "$_Locked" -eq 1 ]; then
+        rmdir "$_Lk" 2>/dev/null || true
+    fi
     if [ -n "${W2U_STATUS_TRACE:-}" ]; then
         for _Pair in "$@"; do
             case "$_Pair" in
@@ -2381,6 +2408,8 @@ w2u_parse_args() {
             --status-file)  w2u_take_arg "$1" "${2-}"; _StatusFile="$_ArgVal"; shift 2 ;;
             --chown)        w2u_take_arg "$1" "${2-}"; _Chown="$_ArgVal"; shift 2 ;;
             --neu-zuerst)   w2u_take_arg "$1" "${2-}"; _NewDays="$_ArgVal"; shift 2 ;;
+            --name)         w2u_take_arg "$1" "${2-}"; _TgtName="$_ArgVal"; shift 2 ;;
+            --anlegen)      _MkDst=1; shift ;;
             --version)      printf 'win2unix pull.sh %s\n' "$W2U_VERSION"; exit 0 ;;
             -h|--help)      w2u_usage; exit 0 ;;
             -*)             w2u_die "unbekannte Option: $1" ;;
@@ -2447,6 +2476,7 @@ w2u_parse_args() {
     done
     case "$_SrcUrl" in
         */)
+            [ -z "$_TgtName" ] || w2u_die "--name geht nur mit einer Quelle OHNE Schraegstrich am Ende (die Schraegstrich-Form schreibt den Inhalt direkt ins Ziel)"
             _SrcSlash=1
             # Inhalt direkt ins Ziel. Auch hier koennen mehrere Schraegstriche
             # stehen ("…/Archiv//"), sonst bliebe einer im Pfad stehen und
@@ -2458,6 +2488,15 @@ w2u_parse_args() {
             ;;
         *)
             _Base="$(basename "$_SrcUrl")"
+            if [ -n "$_TgtName" ]; then
+                # Der INHALT der Quelle landet in <ziel>/<name> - fuer alles
+                # Weitere (Zwischenordner, Sperre, Link) ist das einfach ein
+                # anderer Name fuer <ziel>/NAME.
+                case "$_TgtName" in
+                    .|..|*/*|-*) w2u_die "--name: ungueltiger Ordnername '$_TgtName' (kein /, nicht . oder .., beginnt nicht mit -)" ;;
+                esac
+                _Base="$_TgtName"
+            fi
             if [ "$_DstDir" = "/" ]; then
                 _DstRoot="/$_Base"
             else
@@ -3087,6 +3126,28 @@ w2u_exclude_prefix_hit() {
     return 0
 }
 
+# --anlegen: legt das Zielverzeichnis samt fehlender Eltern an. Nur die NEU
+# angelegten Ordner bekommen den --chown-Besitzer - vorhandene (z.B.
+# /opt/data) bleiben, wie sie sind.
+w2u_mkdir_chain() {
+    local _Dir="$1" _New="" _D
+    _D="$_Dir"
+    while [ -n "$_D" ] && [ "$_D" != "/" ] && [ ! -d "$_D" ]; do
+        _New="$_D
+$_New"
+        _D="$(dirname "$_D")"
+    done
+    mkdir -p "$_Dir" || w2u_die "Zielverzeichnis nicht anlegbar: $_Dir"
+    w2u_log "Zielverzeichnis angelegt: $_Dir"
+    if [ -n "$_ChownIds" ]; then
+        printf '%s' "$_New" | while IFS= read -r _D; do
+            [ -n "$_D" ] || continue
+            chown "$_ChownIds" "$_D" || w2u_warn "chown $_ChownIds $_D fehlgeschlagen"
+        done
+    fi
+    return 0
+}
+
 w2u_preflight() {
     local _Version _VersionAll _Nl _LogAbs _DstAbs _Rc=0 _Probe=""
     # _RsyncTimeout war der einzige Zahlen-Regler ohne die case-Pruefung, die
@@ -3120,6 +3181,9 @@ w2u_preflight() {
         *openrsync*) w2u_log "openrsync erkannt - kein --info=progress2, kein --iconv (beides unkritisch)" ;;
     esac
 
+    if [ "$_MkDst" -eq 1 ] && [ ! -d "$_DstDir" ] && [ "$_VerifyOnly" -eq 0 ] && [ "$_DryRun" -eq 0 ]; then
+        w2u_mkdir_chain "$_DstDir"
+    fi
     [ -d "$_DstDir" ] || w2u_die "Zielverzeichnis existiert nicht: $_DstDir"
     # Schreibrecht nur verlangen, wo auch geschrieben wird: ein --verify-only
     # gegen ein schreibgeschuetzt gemountetes Archiv ist ein voellig
@@ -3483,6 +3547,8 @@ main() {
         # Frisch anlegen: Werte eines frueheren Laufs (result, message) duerfen
         # nicht in diesen hineinwirken.
         : > "$_StatusFile" 2>/dev/null || w2u_die "Statusdatei nicht schreibbar: $_StatusFile"
+        # Sperre eines per kill -9 beendeten Vorlaufs: noch schreibt hier niemand.
+        rmdir "${_StatusFile}.lk" 2>/dev/null || true
         _StatusReady=1
         w2u_status "phase=preflight" "pid=$$" "started=$(date +%s)" "src=$_SrcUrl" "dst=$_DstRoot" \
             "result=" "message=" "report=" "chunks_total=0" "chunks_done=0" "kb_dst=" "parallel=" \
