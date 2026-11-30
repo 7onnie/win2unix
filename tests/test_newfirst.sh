@@ -74,7 +74,8 @@ _Z="$_TmpRoot/z"
 mkdir -p "$_Z"
 _St="$_TmpRoot/state"
 : > "$_St"
-_Out="$(bash "$_Probe" "$_Root/pull.sh" "$_St" --jobs 2 --neu-zuerst 30 --status-file "$_TmpRoot/status" "$D_Url/A/B/NAME" "$_Z" 2>&1)"; _Rc=$?
+mkdir -p "$_TmpRoot/logs"
+_Out="$(bash "$_Probe" "$_Root/pull.sh" "$_St" --jobs 2 --neu-zuerst 30 --status-file "$_TmpRoot/status" --log-dir "$_TmpRoot/logs" "$D_Url/A/B/NAME" "$_Z" 2>&1)"; _Rc=$?
 t_assert_rc 0 "$_Rc" "Lauf mit --neu-zuerst: rc 0"
 t_assert_contains "$_Out" "ERGEBNIS: PASS" "Lauf mit --neu-zuerst: PASS"
 t_assert_eq "neu" "$(sed -n 's/^VOR_NEU=//p' "$_St")" "neue Datei (tief) liegt VOR der normalen Phase am Ziel"
@@ -84,5 +85,10 @@ t_assert_eq "" "$(diff -r "$_Src/A/B/NAME" "$_Z/NAME" 2>&1)" "am Ende inhaltlich
 t_assert_contains "$_Out" "neue Dateien zuerst" "der Vorlauf wird angesagt"
 t_assert_contains "$_Out" ", 0 fehlgeschlagen" "Chunk-Buchfuehrung unveraendert"
 t_assert_eq "2" "$(sed -n 's/^new_total=//p' "$_TmpRoot/status")" "Status: new_total = Zahl neuer Dateien"
+# Logs des Vorlaufs tragen ein eigenes Praefix: sonst ueberschreibt die
+# Hauptphase sie (beide zerlegen in chunk.aaaa, chunk.aaab, ...).
+_NeuLogs="$(ls "$_TmpRoot/logs" | grep -c '^neu-chunk\.')" || _NeuLogs=0
+[ "$_NeuLogs" -ge 1 ] && _Ok=ja || _Ok=nein
+t_assert_eq "ja" "$_Ok" "Vorlauf-Logs heissen neu-chunk.* (gefunden: $_NeuLogs)"
 
 t_summary

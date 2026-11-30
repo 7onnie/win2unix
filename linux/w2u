@@ -529,9 +529,10 @@ def _form(stdscr, curses):
         for i, (label, default) in enumerate(fields):
             stdscr.move(3 + i, 2)
             stdscr.clrtoeol()
-            safe_addstr(stdscr, 3 + i, 2, f"{label} [{default}]: ")
+            prompt = f"{label} [{default}]: "
+            safe_addstr(stdscr, 3 + i, 2, prompt)
             stdscr.refresh()
-            raw = stdscr.getstr(3 + i, 4 + len(label) + len(default) + 4, 200)
+            raw = stdscr.getstr(3 + i, 2 + len(prompt), 200)
             v = raw.decode("utf-8", "replace").strip() if raw else ""
             values.append(v or default)
     finally:

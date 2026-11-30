@@ -291,6 +291,68 @@ t_assert_eq "ja" "$_Has" "Absturz mit Link: danach echter Ordner"
 t_assert_eq "" "$(diff -r "$_SrcB" "$_Z/BRIEFE" 2>&1)" "Absturz mit Link: inhaltlich identisch"
 s_clean "$_Z" "Absturz mit Link"
 
+# ---- 8: Funde aus #10 -------------------------------------------------------
+# M3: --verify-only nach einem Absturz nennt den Zwischenordner.
+_Z="$_TmpRoot/z8a"
+_Leaf="$_Z/.w2u-stage-BRIEFE/Konv/Albis/AlbisWin/BRIEFE"
+mkdir -p "$_Leaf/1"
+cp -p "$_SrcB/1/1 AC.DOC" "$_Leaf/1/"
+_Out="$(bash "$_Root/pull.sh" --verify-only "$_Url" "$_Z" 2>&1)"; _Rc=$?
+t_assert_rc 1 "$_Rc" "M3: --verify-only ohne Ziel: Abbruch"
+t_assert_contains "$_Out" "liegt im Zwischenordner" "M3: die Meldung nennt den Zwischenordner"
+[ -e "$_Leaf/1/1 AC.DOC" ] && _Has=ja || _Has=nein
+t_assert_eq "ja" "$_Has" "M3: Zwischenordner unangetastet"
+
+# M2: Im Zwischenordner liegt der Bestand eines Laufs mit ANDEREM Quellpfad.
+# Der eigene Pfad findet ihn nicht - frueher: alles neu, Alt-Bestand bleibt mit
+# Warnung liegen. Jetzt: Abbruch, nichts angefasst, Pfad genannt.
+_Z="$_TmpRoot/z8b"
+mkdir -p "$_Z/.w2u-stage-BRIEFE/Alt/Pfad/BRIEFE/1"
+echo alt > "$_Z/.w2u-stage-BRIEFE/Alt/Pfad/BRIEFE/1/x.doc"
+_Out="$(bash "$_Root/pull.sh" --jobs 4 "$_Url" "$_Z" 2>&1)"; _Rc=$?
+t_assert_rc 1 "$_Rc" "M2: fremder Bestand im Zwischenordner: Abbruch"
+t_assert_contains "$_Out" "Alt/Pfad/BRIEFE" "M2: die Meldung nennt den fremden Bestand"
+t_assert_eq "alt" "$(cat "$_Z/.w2u-stage-BRIEFE/Alt/Pfad/BRIEFE/1/x.doc" 2>/dev/null)" "M2: fremder Bestand unangetastet"
+[ -e "$_Z/BRIEFE" ] && _Has=ja || _Has=nein
+t_assert_eq "nein" "$_Has" "M2: kein neues Ziel angelegt"
+[ -e "$_Z/.w2u-stage-BRIEFE.lock" ] && _Has=ja || _Has=nein
+t_assert_eq "nein" "$_Has" "M2: Sperre wieder frei"
+# Gegenprobe: eigener Bestand UND eigener Link aus 0.3.0 (Absturz mitten in der
+# Phase) werden weiter zurueckgeholt, nicht als fremd abgelehnt.
+_Z="$_TmpRoot/z8c"
+_Leaf="$_Z/.w2u-stage-BRIEFE/Konv/Albis/AlbisWin/BRIEFE"
+mkdir -p "$_Leaf/1"
+cp -p "$_SrcB/1/1 AC.DOC" "$_Leaf/1/"
+ln -s ".w2u-stage-BRIEFE/Konv/Albis/AlbisWin/BRIEFE" "$_Z/BRIEFE"
+_Out="$(bash "$_Root/pull.sh" --jobs 4 "$_Url" "$_Z" 2>&1)"; _Rc=$?
+t_assert_rc 0 "$_Rc" "M2-Gegenprobe: eigener Bestand mit Link: rc 0"
+t_assert_contains "$_Out" "ERGEBNIS: PASS" "M2-Gegenprobe: PASS"
+s_clean "$_Z" "M2-Gegenprobe"
+
+# M5: ein unverankertes Ausschlussmuster gleich einem Teil des Quellpfads
+# schliesst in jedem Worker alles aus. Im Preflight ablehnen.
+_Z="$_TmpRoot/z8d"
+mkdir -p "$_Z"
+printf '%s\n' '*.tmp' 'Albis' > "$_TmpRoot/excl-m5"
+_Out="$(bash "$_Root/pull.sh" --jobs 4 --exclude-from "$_TmpRoot/excl-m5" "$_Url" "$_Z" 2>&1)"; _Rc=$?
+t_assert_rc 1 "$_Rc" "M5: Muster gleich einem Pfadteil: Abbruch"
+t_assert_contains "$_Out" "Albis" "M5: die Meldung nennt das Muster"
+t_assert_eq "" "$(ls -A "$_Z")" "M5: nichts angelegt"
+printf '%s\n' '*.tmp' '# Albis' '+ Albis' > "$_TmpRoot/excl-m5b"
+_Out="$(bash "$_Root/pull.sh" --jobs 4 --exclude-from "$_TmpRoot/excl-m5b" "$_Url" "$_Z" 2>&1)"; _Rc=$?
+t_assert_rc 0 "$_Rc" "M5: Kommentar und Einschlussregel sind kein Ausschluss: rc 0"
+
+# M4: Rueckfallpfad (Ziel ist ein Symlink) mit --exclude-from: Abbruch VOR der
+# Zerlegung, kein leeres Ziel bleibt liegen.
+_Z="$_TmpRoot/z8e"
+mkdir -p "$_Z" "$_TmpRoot/anders"
+ln -s "$_TmpRoot/anders" "$_Z/BRIEFE"
+printf '%s\n' '*.tmp' > "$_TmpRoot/excl-m4"
+_Out="$(bash "$_Root/pull.sh" --jobs 4 --exclude-from "$_TmpRoot/excl-m4" "$_Url" "$_Z" 2>&1)"; _Rc=$?
+t_assert_rc 1 "$_Rc" "M4: Symlink-Ziel mit --exclude-from: Abbruch"
+s_absent "$_Out" "zerlege " "M4: Abbruch vor der Zerlegung"
+t_assert_eq "" "$(ls -A "$_TmpRoot/anders")" "M4: am Link-Ziel nichts angelegt"
+
 # ---- 6: Schraegstrich-Form bleibt einstroemig, ohne Zwischenordner ----------
 _Z="$_TmpRoot/z7"
 mkdir -p "$_Z"

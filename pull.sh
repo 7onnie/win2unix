@@ -780,8 +780,15 @@ w2u_chunk() {
 #    garantiert.
 w2u_run_chunk() {
     local _ChunkFile="$1"
-    local _Name _Try=1 _Rc=255
+    local _Name _Try=1 _Rc=255 _LogName
     _Name="$(basename "$_ChunkFile")"
+    # Der Vorlauf "neue Dateien zuerst" zerlegt in dieselben Namen (chunk.aaaa
+    # ...) wie die Hauptphase - ohne eigenes Praefix ueberschriebe die eine die
+    # Logs der anderen. Die Ergebniszeile behaelt den Chunknamen.
+    _LogName="$_Name"
+    case "$_ChunkFile" in
+        */newchunks/*) _LogName="neu-$_Name" ;;
+    esac
 
     # ACHTUNG: "$(printf '\n')" waere hier eine Falle - Kommandosubstitution
     # entfernt ALLE abschliessenden Newlines, das Ergebnis ist eine leere
@@ -825,7 +832,7 @@ w2u_run_chunk() {
 
     while [ "$_Try" -le "$_MaxRetry" ]; do
         _Rc=0
-        "$_RsyncBin" "${_Args[@]}" "${_ParSrc%/}/" "${_ParDst%/}/" > "$_LogDir/$_Name.$_Try.log" 2>&1 || _Rc=$?
+        "$_RsyncBin" "${_Args[@]}" "${_ParSrc%/}/" "${_ParDst%/}/" > "$_LogDir/$_LogName.$_Try.log" 2>&1 || _Rc=$?
         [ "$_Rc" -eq 0 ] && break
         # Abbruch von aussen (Issue #14): rsync beendet sich auf SIGINT/SIGTERM
         # mit rc 20, stirbt also nicht AM Signal - die Huelle haelt es sonst fuer
@@ -2794,6 +2801,53 @@ w2u_stage_recover() {
     w2u_stage_prune
 }
 
+# #10 M2: Liegt im Zwischenordner noch etwas, nachdem der eigene Bestand
+# zurueckgeholt ist, stammt es von einem Lauf mit ANDEREM Quellpfad (unter
+# Windows z.B. andere Schreibweise desselben Ordners). Frueher: alles neu
+# uebertragen, der alte Teilbestand blieb mit einer Warnung liegen. Jetzt:
+# Abbruch, nichts angefasst - zusammenfuehren kann nur ein Mensch.
+w2u_stage_foreign() {
+    local _Dir _List
+    [ "$_Stage" -eq 1 ] || return 0
+    [ -e "$_StageDir" ] || return 0
+    # Pruef- und Trockenlauf veraendern nichts, auch keine leeren Ordner.
+    if [ "$_VerifyOnly" -eq 1 ] || [ "$_DryRun" -eq 1 ]; then
+        return 0
+    fi
+    # Die eigene leere Kette (z.B. nach einem Absturz direkt nach "mkdir -p")
+    # zaehlt nicht.
+    _Dir="${_StageLeaf}"
+    while [ "$_Dir" != "$_StageDir" ] && [ -n "$_Dir" ]; do
+        rmdir "$_Dir" 2>/dev/null || true
+        _Dir="${_Dir%/*}"
+    done
+    rmdir "$_StageDir" 2>/dev/null || true
+    [ -e "$_StageDir" ] || return 0
+    _List="$(cd "$_StageDir" 2>/dev/null && find . -mindepth 1 -type d 2>/dev/null \
+        | awk '{ sub(/^\.\//, ""); print }' | sort | tail -n 3 | tr '\n' ' ')"
+    w2u_die "Im Zwischenordner $_StageDir liegt ein Bestand eines Laufs mit ANDEREM Quellpfad: ${_List% }. Er gehoert nicht zu '$_SrcPrefix' und wird nicht angefasst. Gehoert er zu diesem Ziel (andere Schreibweise desselben Windows-Ordners): von Hand nach $_DstRoot verschieben, dann $_StageDir entfernen und denselben Aufruf wiederholen. Sonst nur $_StageDir entfernen."
+}
+
+# #10 M4: Laesst sich der Zwischenordner sicher nicht einrichten (Ziel ist ein
+# Symlink oder liegt auf einer anderen Platte), steht der Rueckfall auf einen
+# Strom schon jetzt fest. Mit --no-verify oder --exclude-from lehnt
+# w2u_einstroemig ihn ab - also hier, vor Zerlegung und "mkdir -p", statt
+# danach mit einem leeren <ziel>/NAME als Rest.
+w2u_stage_precheck() {
+    local _Why=""
+    [ "$_Stage" -eq 1 ] || return 0
+    [ "$_VerifyOnly" -eq 0 ] && [ "$_DryRun" -eq 0 ] || return 0
+    [ "$_DoVerify" -eq 0 ] || [ -n "$_ExcludeFrom" ] || return 0
+    if [ -L "$_DstRoot" ]; then
+        _Why="$_DstRoot ist ein Symlink"
+    elif [ -e "$_DstRoot" ] && [ "$(w2u_dev_of "$_DstRoot")" != "$(w2u_dev_of "$_DstDir/.")" ]; then
+        _Why="$_DstRoot liegt auf einer anderen Platte als $_DstDir"
+    fi
+    [ -n "$_Why" ] || return 0
+    w2u_einstroemig "der Zwischenordner fuer die parallele Phase ginge nicht: $_Why" \
+        "Das Ziel auf dieselbe Platte legen wie das Zielverzeichnis, oder das Ziel auf dem ganzen modul-relativen Pfad enden lassen: 'pull.sh $_SrcRoot/$_SrcPrefix <ziel>/${_SrcPrefix%/*}'."
+}
+
 # Vor der parallelen Phase: <ziel>/NAME in den Zwischenordner umbenennen.
 # rc 1 heisst: es geht nicht, nichts wurde veraendert - der Aufrufer schaltet
 # laut auf einstroemig um. Nur bei GLEICHEM Geraet: "mv" ueber Geraetegrenzen
@@ -2862,6 +2916,47 @@ w2u_stage_out() {
     _WorkRoot=""
     w2u_log "Zwischenordner zurueck: $_StageLeaf -> $_DstRoot"
     w2u_stage_prune
+}
+
+# Setzt _PrefixHit auf das erste Ausschlussmuster (ohne inneren Schraegstrich,
+# keine Einschlussregel, kein Kommentar), das auf einen Teil von PRAEFIX passt
+# - als Shell-Glob, das deckt *, ? und [..] wie bei rsync ab. Sonst leer.
+w2u_exclude_prefix_hit() {
+    local _File="$1" _Prefix="$2" _Line _Pat _Comp _Rest
+    _PrefixHit=""
+    while IFS= read -r _Line || [ -n "$_Line" ]; do
+        _Line="${_Line%$'\r'}"
+        _Pat="$_Line"
+        while :; do
+            case "$_Pat" in
+                " "*|"$(printf '\t')"*) _Pat="${_Pat#?}" ;;
+                *) break ;;
+            esac
+        done
+        case "$_Pat" in
+            ''|'#'*|';'*|'+'*) continue ;;
+            '- '*) _Pat="${_Pat#- }" ;;
+            '-'*) _Pat="${_Pat#-}" ;;
+        esac
+        _Pat="${_Pat%/}"
+        case "$_Pat" in
+            ''|*/*) continue ;;
+        esac
+        _Rest="$_Prefix"
+        while [ -n "$_Rest" ]; do
+            _Comp="${_Rest%%/*}"
+            # shellcheck disable=SC2254
+            case "$_Comp" in
+                $_Pat)
+                    _PrefixHit="$_Pat"
+                    return 0
+                    ;;
+            esac
+            [ "$_Rest" = "${_Rest#*/}" ] && break
+            _Rest="${_Rest#*/}"
+        done
+    done < "$_File"
+    return 0
 }
 
 w2u_preflight() {
@@ -2966,10 +3061,32 @@ w2u_preflight() {
         fi
     fi
 
+    # #10 M5: Ein UNverankertes Muster, das einem Teil des modul-relativen
+    # Praefixes gleicht ("Albis" bei .../Albis/AlbisWin/BRIEFE), trifft in der
+    # parallelen Phase (Pfade ab der Modulwurzel) die Elternordner und schliesst
+    # in jedem Worker ALLES aus - in Sweep und Verify (Wurzel = Quelle) dagegen
+    # nichts. Geprueft werden nur Muster ohne inneren Schraegstrich; die
+    # vergleicht rsync mit jedem einzelnen Pfadteil.
+    if [ -n "$_ExcludeFrom" ] && [ -n "$_SrcPrefix" ] \
+       && [ "$_ParMode" = "parallel" ] && [ "$_VerifyOnly" -eq 0 ]; then
+        w2u_exclude_prefix_hit "$_ExcludeFrom" "$_SrcPrefix"
+        if [ -n "$_PrefixHit" ]; then
+            if [ "$_DryRun" -eq 1 ]; then
+                w2u_warn "Ausschlussmuster '$_PrefixHit' in $_ExcludeFrom trifft einen Teil des Quellpfads '$_SrcPrefix'; ein echter Lauf wuerde deshalb abgelehnt."
+            else
+                w2u_die "Ausschlussmuster '$_PrefixHit' in $_ExcludeFrom trifft einen Teil des Quellpfads '$_SrcPrefix'. In der parallelen Phase schloesse es in jedem Worker ALLES aus (alle Chunks scheitern, FAIL). Muster genauer fassen (z.B. mit einem Teil darunter: 'Albis/Sonderordner'), oder gegen die Modulwurzel laufen."
+            fi
+        fi
+    fi
+
     if [ "$_VerifyOnly" -eq 1 ]; then
         # Ohne Zielbaum gibt es nichts zu vergleichen. Der Lauf wuerde sonst
         # die volle Pruefzeit brauchen und am Ende "remote N / lokal 0" melden -
         # richtig, aber teuer erkauft.
+        if [ ! -d "$_DstRoot" ] && [ "$_Stage" -eq 1 ] && [ -e "$_StageLeaf" ]; then
+            # #10 M3: nach einem Absturz liegt der Bestand im Zwischenordner.
+            w2u_die "--verify-only: $_DstRoot fehlt, der Bestand liegt im Zwischenordner $_StageLeaf (abgebrochener Lauf). Erst ein normaler Lauf mit demselben Aufruf holt ihn zurueck und setzt fort."
+        fi
         [ -d "$_DstRoot" ] || w2u_die "--verify-only, aber am Ziel gibt es nichts zu pruefen: $_DstRoot existiert nicht"
     fi
     # ---- Logverzeichnis ---------------------------------------------------
@@ -3022,6 +3139,8 @@ w2u_preflight() {
         w2u_stage_lock
     fi
     w2u_stage_recover
+    w2u_stage_foreign
+    w2u_stage_precheck
 
     # Angelegt wird nur, wenn wirklich uebertragen wird: ein Trockenlauf, der
     # Verzeichnisse anlegt, ist kein Trockenlauf.
@@ -3165,7 +3284,10 @@ w2u_cleanup() {
         wait "$_HbPid" 2>/dev/null || true
         _HbPid=""
     fi
-    if [ -n "$_WorkRoot" ]; then
+    # "-e _StageLeaf" dazu (#10 M7): ein Signal zwischen dem "mv" zurueck und
+    # "_WorkRoot=''" in w2u_stage_out haette sonst einen Bestand im
+    # Zwischenordner gemeldet, der schon am Ziel liegt.
+    if [ -n "$_WorkRoot" ] && [ -e "$_StageLeaf" ]; then
         # Kein Zurueckbenennen hier: es koennen noch rsync-Kinder in den
         # Zwischenordner schreiben. Der naechste Lauf raeumt auf.
         printf '[%s] Der Bestand liegt im Zwischenordner %s - derselbe Aufruf holt ihn nach %s zurueck und setzt fort.\n' "$(date '+%H:%M:%S')" "$_StageLeaf" "$_DstRoot" >&2
