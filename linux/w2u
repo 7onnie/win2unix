@@ -48,13 +48,14 @@ def valid_name(name: str) -> bool:
 def source_url(ip: str, path: str) -> str:
     """Windows-Pfad (F:\\a\\b oder f:/a/b) plus IP -> rsync://ip/f/a/b.
 
-    Eine fertige rsync://-URL wird unveraendert (ohne Schraegstrich am Ende)
-    zurueckgegeben. Das Laufwerk allein ist kein Auftrag: ohne Ordnernamen
-    gaebe es kein <ziel>/NAME.
+    Wie bei rsync: ein Schraegstrich (\\ oder /) am Ende heisst "nur der
+    Inhalt" und bleibt als "/" am Ende der URL stehen (add() wertet ihn aus).
+    Das Laufwerk allein ist kein Auftrag.
     """
     path = (path or "").strip()
     if path.startswith("rsync://"):
-        return path.rstrip("/")
+        return path.rstrip("/") + ("/" if path.endswith("/") else "")
+    content = path.endswith("\\") or path.endswith("/")
     ip = (ip or "").strip()
     if not ip:
         raise ValueError("Quell-IP fehlt")
@@ -65,7 +66,7 @@ def source_url(ip: str, path: str) -> str:
     rest = re.sub(r"/+", "/", rest)
     if not rest:
         raise ValueError("nur ein Laufwerk angegeben - welcher Ordner soll geholt werden?")
-    return f"rsync://{ip}/{drive}/{rest}"
+    return f"rsync://{ip}/{drive}/{rest}" + ("/" if content else "")
 
 
 def read_kv(path: Path) -> dict:
@@ -110,7 +111,8 @@ def list_jobs() -> list:
 
 
 def target_of(conf: dict) -> str:
-    return str(Path(conf.get("DST", "")) / conf.get("SRC", "").rstrip("/").rsplit("/", 1)[-1])
+    name = conf.get("NAME") or conf.get("SRC", "").rstrip("/").rsplit("/", 1)[-1]
+    return str(Path(conf.get("DST", "")) / name)
 
 
 def owner_ok(owner: str) -> bool:
@@ -162,34 +164,51 @@ def unit_show(name: str) -> dict:
 # ---------------------------------------------------------------------------
 # Auftraege
 # ---------------------------------------------------------------------------
-def add(name, src, dst, owner, jobs=0, newdays=DEFAULT_NEWDAYS):
-    if not valid_name(name):
+def add(jobname, src, dst, owner, jobs=0, newdays=DEFAULT_NEWDAYS):
+    if not valid_name(jobname):
         raise ValueError("Name: nur a-z, 0-9, - und _, hoechstens 40 Zeichen, beginnt mit Buchstabe/Ziffer")
-    if job_conf_path(name).exists():
-        raise ValueError(f"Auftrag {name!r} gibt es schon")
+    if job_conf_path(jobname).exists():
+        raise ValueError(f"Auftrag {jobname!r} gibt es schon")
     if not src.startswith("rsync://"):
         raise ValueError("Quelle muss eine rsync://-URL sein (oder IP + Windows-Pfad)")
+    if not os.path.isabs(dst):
+        raise ValueError(f"Ziel {dst!r} ist kein absoluter Pfad (beginnt mit /)")
+    dst = os.path.normpath(dst)
+    name = ""
     if src.endswith("/"):
-        raise ValueError("Quelle ohne Schraegstrich am Ende angeben - sonst gaebe es kein <ziel>/NAME")
-    if not Path(dst).is_dir():
-        raise ValueError(f"Zielverzeichnis {dst} existiert nicht")
+        # Inhalt-Form: der Inhalt der Quelle kommt IN dst. Intern ist das
+        # <eltern>/<name> mit pull.sh --name, also weiter parallel.
+        src = src.rstrip("/")
+        if dst == "/":
+            raise ValueError("Inhalt direkt nach / geht nicht - Zielordner angeben")
+        tp = Path(dst)
+        if tp.exists() and (not tp.is_dir() or any(tp.iterdir())):
+            raise ValueError(f"{dst} ist nicht leer - mit Schraegstrich am Ende (nur Inhalt) "
+                             "nur in einen leeren oder neuen Ordner; sonst den Ordner selbst holen "
+                             "(ohne Schraegstrich)")
+        name = tp.name
+        dst = str(tp.parent)
     if not owner_ok(owner):
         raise ValueError(f"Besitzer {owner!r} unbekannt (Format BENUTZER:GRUPPE)")
-    new = {"SRC": src, "DST": str(Path(dst)), "OWNER": owner}
+    new = {"SRC": src, "DST": dst, "OWNER": owner}
+    if name:
+        new["NAME"] = name
     tgt = target_of(new)
     for other in list_jobs():
         if target_of(read_job(other)) == tgt:
             raise ValueError(f"Auftrag {other!r} schreibt schon nach {tgt}")
     conf = {
         "SRC": src,
-        "DST": str(Path(dst)),
+        "DST": dst,
         "OWNER": owner,
         "JOBS": str(int(jobs or 0)),
         "NEWDAYS": str(int(newdays or 0)),
         "CREATED": datetime.datetime.now().isoformat(timespec="seconds"),
     }
+    if new.get("NAME"):
+        conf["NAME"] = new["NAME"]
     (ETC / "jobs").mkdir(parents=True, exist_ok=True)
-    write_kv(job_conf_path(name), conf)
+    write_kv(job_conf_path(jobname), conf)
     return conf
 
 
@@ -300,7 +319,10 @@ def cmd_run(name) -> int:
         cmd += ["--jobs", conf["JOBS"]]
     if int(conf.get("NEWDAYS") or 0) > 0:
         cmd += ["--neu-zuerst", conf["NEWDAYS"]]
-    cmd += [conf["SRC"], conf["DST"]]
+    if conf.get("NAME"):
+        cmd += ["--name", conf["NAME"]]
+    # Fehlende Zielordner legt der Dienst (als root) selbst an.
+    cmd += ["--anlegen", conf["SRC"], conf["DST"]]
 
     runs = _runs(name)
     attempts = int(runs.get("attempts") or 0) + 1
@@ -375,6 +397,7 @@ ETA_PHASES = ("parallel", "neu-zuerst")
 
 def fmt_eta(secs) -> str:
     """Restzeit grob, mit "~": Chunks sind ungleich gross."""
+    """TT:HH:MM (Tage:Stunden:Minuten), grob: Chunks sind ungleich gross."""
     if secs == "stockt":
         return "stockt"
     try:
@@ -384,15 +407,24 @@ def fmt_eta(secs) -> str:
     if s < 0:
         return ""
     if s >= 100 * 86400:
-        return "> 99 T"
+        return ">99 Tage"
     d, rest = divmod(s, 86400)
     h, rest = divmod(rest, 3600)
-    m = rest // 60
-    if d:
-        return f"~{d} T {h} h" if h else f"~{d} T"
-    if h:
-        return f"~{h} h {m} min" if m else f"~{h} h"
-    return f"~{max(m, 1)} min"
+    m = max(rest // 60, 1) if (d, h) == (0, 0) else rest // 60
+    return f"{d:02d}:{h:02d}:{m:02d}"
+
+
+def _short_num(v) -> str:
+    """250064 -> 250k, 2700000 -> 2.7M: die Zahl neuer Dateien, platzsparend."""
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        return str(v)
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 10_000:
+        return f"{n // 1000}k"
+    return str(n)
 
 
 def job_state(name) -> dict:
@@ -407,11 +439,11 @@ def job_state(name) -> dict:
     except ValueError:
         age = None
     if active == "active" and sub == "running":
-        label = "keine Rückmeldung" if (age is not None and age > STALE_SECS) else "läuft"
+        label = "keine Antwort" if (age is not None and age > STALE_SECS) else "läuft"
     elif active == "activating" or sub == "auto-restart":
-        label = "wartet auf Neustart"
+        label = "startet neu"
     elif unit.get("ExecMainStatus") == "3" and active in ("failed", "inactive"):
-        label = "aufgegeben" if runs.get("given_up") == "1" else "Einrichtungsfehler"
+        label = "aufgegeben" if runs.get("given_up") == "1" else "Konfig-Fehler"
     elif active == "failed":
         label = "abgebrochen"
     elif st.get("result") == "PASS":
@@ -426,7 +458,7 @@ def job_state(name) -> dict:
         # Im Vorlauf zaehlen Chunks der neuen Dateien (Chunk = ein Paket aus
         # Dateien), angezeigt mit der Zahl neuer Dateien.
         nt = st.get("new_total", "")
-        progress = (f"neu {st.get('new_done', '0')}/{st.get('new_chunks', '?')} ({nt} Dat.)"
+        progress = (f"neu {st.get('new_done', '0')}/{st.get('new_chunks', '?')} ({_short_num(nt)})"
                     if nt else "")
     eta = ""
     if label == "läuft" and st.get("phase") in ETA_PHASES:
@@ -476,8 +508,8 @@ def short_src(url: str, width: int) -> str:
 # ---------------------------------------------------------------------------
 # TUI
 # ---------------------------------------------------------------------------
-COLS = [("NAME", 14), ("QUELLE", 22), ("STATUS", 20), ("PHASE", 11), ("FORTSCHRITT", 24),
-        ("REST", 11), ("NEUSTARTS", 9)]
+COLS = [("NAME", 14), ("QUELLE", 22), ("STATUS", 13), ("PHASE", 10), ("FORTSCHRITT", 36),
+        ("REST TT:HH:MM", 13), ("NEUSTARTS", 9)]
 
 
 def render_rows(states: list, rates: dict) -> list:
@@ -509,14 +541,14 @@ def safe_addstr(scr, y, x, text, attr=0, err=None):
 
 
 def _color_for(label: str) -> int:
-    return {"läuft": 2, "erledigt": 2, "wartet auf Neustart": 3, "keine Rückmeldung": 3,
-            "aufgegeben": 1, "Einrichtungsfehler": 1}.get(label, 0)
+    return {"läuft": 2, "erledigt": 2, "startet neu": 3, "keine Antwort": 3,
+            "aufgegeben": 1, "Konfig-Fehler": 1}.get(label, 0)
 
 
 def _form(stdscr, curses):
     """Eingabeformular fuer einen neuen Auftrag. Gibt dict oder None zurueck."""
-    fields = [("Name (a-z0-9-_)", ""), ("Quell-IP", ""), ("Quellpfad (F:\\...\\ORDNER)", ""),
-              ("Zielverzeichnis", "/opt/data/files"), ("Besitzer (U:G)", "tomedo:tomedo"),
+    fields = [("Name (a-z0-9-_)", ""), ("Quell-IP", ""), ("Quellpfad (F:\\...\\ORDNER = Ordner, mit \\ am Ende = nur Inhalt)", ""),
+              ("Ziel (fehlende Ordner werden angelegt)", "/opt/data/files"), ("Besitzer (U:G)", "tomedo:tomedo"),
               ("Parallelität (0 = messen)", "0"), ("Neue Dateien zuerst: Tage (0 = aus)", str(DEFAULT_NEWDAYS))]
     values = []
     curses.echo()
@@ -635,7 +667,7 @@ def tui():
                 safe_addstr(stdscr, y, 0, f" Ziel: {s['target']}   Besitzer: {s['owner']}   FAIL in Folge: {s['fail_streak']}"[:w])
                 safe_addstr(stdscr, y + 1, 0, f" Quelle: {s['src']}"[:w])
                 safe_addstr(stdscr, y + 2, 0, f" Meldung: {s['message'] or '–'}"[:w],
-                              curses.color_pair(1) if s["label"] in ("aufgegeben", "Einrichtungsfehler") else 0)
+                              curses.color_pair(1) if s["label"] in ("aufgegeben", "Konfig-Fehler") else 0)
             else:
                 safe_addstr(stdscr, 3, 2, "Noch kein Auftrag - [n] legt einen an.")
             safe_addstr(stdscr, h - 2, 0, (" " + msg)[:w], curses.A_BOLD)
@@ -662,9 +694,9 @@ def tui():
                     if problem:
                         msg = f"Quelle nicht erreichbar ({problem}) - nicht angelegt"
                     else:
-                        add(f["name"], f["src"], f["dst"], f["owner"], f["jobs"], f["newdays"])
+                        conf = add(f["name"], f["src"], f["dst"], f["owner"], f["jobs"], f["newdays"])
                         cmd_start(f["name"])
-                        msg = f"{f['name']} angelegt und gestartet"
+                        msg = f"{f['name']} gestartet -> {target_of(conf)}"
                 elif cur and k == ord("s"):
                     cmd_start(cur)
                     msg = f"{cur} gestartet"
@@ -713,8 +745,8 @@ def main(argv=None):
     a = sub.add_parser("add", help="Auftrag anlegen")
     a.add_argument("name")
     a.add_argument("--ip", default="", help="Quell-IP (mit --pfad)")
-    a.add_argument("--pfad", default="", help="Windows-Pfad, z.B. F:\\Ordner\\BRIEFE, oder rsync://-URL")
-    a.add_argument("--ziel", required=True, help="Zielverzeichnis, darunter entsteht NAME")
+    a.add_argument("--pfad", default="", help="Windows-Pfad, z.B. F:\\Ordner\\BRIEFE (Ordner) oder F:\\Ordner\\BRIEFE\\ (nur Inhalt), oder rsync://-URL")
+    a.add_argument("--ziel", required=True, help="Ziel: ohne Schraegstrich am Pfad entsteht darunter ORDNER, mit Schraegstrich IST es der Zielordner; fehlende Ordner werden angelegt")
     a.add_argument("--besitzer", required=True, help="BENUTZER:GRUPPE")
     a.add_argument("--jobs", type=int, default=0)
     a.add_argument("--neu-zuerst", type=int, default=DEFAULT_NEWDAYS, dest="newdays")

@@ -78,8 +78,12 @@ class TestHelpers(Base):
         f = self.w2u.source_url
         self.assertEqual(f("192.168.2.3", r"E:\Konvertierung_tomedo\S1_S3\BRIEFE"),
                          "rsync://192.168.2.3/e/Konvertierung_tomedo/S1_S3/BRIEFE")
+        # Schraegstrich am Ende = nur der Inhalt (wie bei rsync): bleibt stehen.
         self.assertEqual(f("10.0.0.1", "f:/SonoGDT/Bildarchiv/"),
-                         "rsync://10.0.0.1/f/SonoGDT/Bildarchiv")
+                         "rsync://10.0.0.1/f/SonoGDT/Bildarchiv/")
+        self.assertEqual(f("10.0.0.1", "F:\\SonoGDT\\Bildarchiv\\"),
+                         "rsync://10.0.0.1/f/SonoGDT/Bildarchiv/")
+        self.assertEqual(f("", "rsync://h/e/x/"), "rsync://h/e/x/")
         self.assertEqual(f("10.0.0.1", r"F:\Ordner mit Leerzeichen\Größe"),
                          "rsync://10.0.0.1/f/Ordner mit Leerzeichen/Größe")
         self.assertEqual(f("", "rsync://h/e/x"), "rsync://h/e/x")
@@ -110,16 +114,54 @@ class TestAdd(Base):
         with self.assertRaises(ValueError):
             add("../x", "rsync://h/f/A", str(self.dst), self.me)
         with self.assertRaises(ValueError):
-            add("a", "rsync://h/f/A", str(self.dst / "fehlt"), self.me)
+            add("a", "rsync://h/f/A", "relativ/pfad", self.me)  # kein absoluter Pfad
         with self.assertRaises(ValueError):
             add("a", "rsync://h/f/A", str(self.dst), "gibtsnicht-w2u:gibtsnicht-w2u")
-        with self.assertRaises(ValueError):
-            add("a", "rsync://h/f/A/", str(self.dst), self.me)   # Schraegstrich-Form
         add("a", "rsync://h/f/X/BRIEFE", str(self.dst), self.me)
         with self.assertRaises(ValueError):                      # gleiches Ziel
             add("b", "rsync://k/e/Y/BRIEFE", str(self.dst), self.me)
         with self.assertRaises(ValueError):                      # gleicher Name
             add("a", "rsync://h/f/Z/ANDERS", str(self.dst), self.me)
+
+
+class TestAddInhalt(Base):
+    """Schraegstrich am Ende: der INHALT kommt in das angegebene Ziel."""
+
+    def test_folder_mode_creates_missing_dst(self):
+        conf = self.w2u.add("a", "rsync://h/f/A/Bilder", str(self.dst / "neu" / "tief"), self.me)
+        self.assertEqual(self.w2u.target_of(conf), str(self.dst / "neu" / "tief" / "Bilder"))
+        self.assertNotIn("NAME", conf)
+
+    def test_content_mode(self):
+        conf = self.w2u.add("c", "rsync://h/f/A/Bilder/", str(self.dst / "BRIEFE"), self.me)
+        self.assertEqual(conf["SRC"], "rsync://h/f/A/Bilder")
+        self.assertEqual(conf["DST"], str(self.dst))
+        self.assertEqual(conf["NAME"], "BRIEFE")
+        self.assertEqual(self.w2u.target_of(self.w2u.read_job("c")), str(self.dst / "BRIEFE"))
+
+    def test_content_mode_target_must_be_empty(self):
+        (self.dst / "VOLL").mkdir()
+        (self.dst / "VOLL" / "fremd.txt").write_text("x")
+        with self.assertRaises(ValueError):
+            self.w2u.add("c", "rsync://h/f/A/Bilder/", str(self.dst / "VOLL"), self.me)
+        (self.dst / "LEER").mkdir()
+        self.w2u.add("d", "rsync://h/f/A/Bilder/", str(self.dst / "LEER"), self.me)
+        with self.assertRaises(ValueError):
+            self.w2u.add("e", "rsync://h/f/A/Bilder/", "/", self.me)
+
+    def test_run_passes_name_and_anlegen(self):
+        self.w2u.add("c", "rsync://h/f/A/Bilder/", str(self.dst / "BRIEFE"), self.me)
+        script = self.tmp / "fake-pull.sh"
+        write_exec(script, f"""#!/bin/sh
+echo "$@" > "{self.tmp}/pull-args"
+exit 1
+""")
+        os.environ["W2U_PULL"] = str(script)
+        self.w2u.cmd_run("c")
+        args = (self.tmp / "pull-args").read_text()
+        self.assertIn("--anlegen", args)
+        self.assertIn("--name BRIEFE", args)
+        self.assertIn(f"rsync://h/f/A/Bilder {self.dst}", args)
 
 
 class TestControl(Base):
@@ -273,10 +315,10 @@ class TestState(Base):
         self.st(phase="parallel", updated=now, chunks_total=10, chunks_done=4)
         self.assertEqual(self.label(), "läuft")
         self.st(phase="parallel", updated=now - 900)
-        self.assertEqual(self.label(), "keine Rückmeldung")
+        self.assertEqual(self.label(), "keine Antwort")
         self.show("j1", ActiveState="activating", SubState="auto-restart", NRestarts=2,
                   UnitFileState="enabled", ExecMainStatus=1)
-        self.assertEqual(self.label(), "wartet auf Neustart")
+        self.assertEqual(self.label(), "startet neu")
         self.show("j1", ActiveState="inactive", SubState="dead", NRestarts=0,
                   UnitFileState="disabled", ExecMainStatus=0)
         self.st(phase="done", result="PASS", updated=now)
@@ -285,10 +327,10 @@ class TestState(Base):
         self.assertEqual(self.label(), "gestoppt")
         self.show("j1", ActiveState="failed", SubState="failed", NRestarts=0,
                   UnitFileState="disabled", ExecMainStatus=1)
-        self.assertEqual(self.label(), "abgebrochen")      # nicht "Einrichtungsfehler"
+        self.assertEqual(self.label(), "abgebrochen")      # nicht "Konfig-Fehler"
         self.show("j1", ActiveState="failed", SubState="failed", NRestarts=0,
                   UnitFileState="enabled", ExecMainStatus=3)
-        self.assertEqual(self.label(), "Einrichtungsfehler")
+        self.assertEqual(self.label(), "Konfig-Fehler")
         (self.jd / "runs").write_text("fail_streak=3\ngiven_up=1\n")
         self.assertEqual(self.label(), "aufgegeben")
 
@@ -307,10 +349,10 @@ class TestState(Base):
         self.show("j1", ActiveState="active", SubState="running", NRestarts=0,
                   UnitFileState="enabled", ExecMainStatus=0)
         self.st(phase="parallel", chunks_total=10, chunks_done=4, eta=7200, eta_at=now, updated=now)
-        self.assertEqual(self.w2u.job_state("j1")["eta"], "~2 h")
+        self.assertEqual(self.w2u.job_state("j1")["eta"], "00:02:00")
         # im Vorlauf: Restzeit nur der neuen Dateien, so gekennzeichnet
         self.st(phase="neu-zuerst", new_chunks=10, new_done=4, eta=7200, eta_at=now, updated=now)
-        self.assertEqual(self.w2u.job_state("j1")["eta"], "neu ~2 h")
+        self.assertEqual(self.w2u.job_state("j1")["eta"], "neu 00:02:00")
         # veraltete Schaetzung (Herzschlag lange still): nichts anzeigen
         self.st(phase="parallel", chunks_total=10, chunks_done=4, eta=7200, eta_at=now - 900,
                 updated=now)
@@ -331,32 +373,38 @@ class TestEtaFormat(Base):
         self.assertEqual(f(""), "")
         self.assertEqual(f("abc"), "")
         self.assertEqual(f("stockt"), "stockt")
-        self.assertEqual(f("0"), "~1 min")
-        self.assertEqual(f("59"), "~1 min")
-        self.assertEqual(f("1500"), "~25 min")
-        self.assertEqual(f("3600"), "~1 h")
-        self.assertEqual(f("5400"), "~1 h 30 min")
-        self.assertEqual(f("86400"), "~1 T")
-        self.assertEqual(f(str(2 * 86400 + 3 * 3600 + 59)), "~2 T 3 h")
-        self.assertEqual(f(str(400 * 86400)), "> 99 T")
+        self.assertEqual(f("0"), "00:00:01")
+        self.assertEqual(f("59"), "00:00:01")
+        self.assertEqual(f("1500"), "00:00:25")
+        self.assertEqual(f("3600"), "00:01:00")
+        self.assertEqual(f("8400"), "00:02:20")
+        self.assertEqual(f("86400"), "01:00:00")
+        self.assertEqual(f(str(2 * 86400 + 3 * 3600 + 59)), "02:03:00")
+        self.assertEqual(f(str(400 * 86400)), ">99 Tage")
+
+    def test_short_num(self):
+        f = self.w2u._short_num
+        self.assertEqual(f("472"), "472")
+        self.assertEqual(f("250064"), "250k")
+        self.assertEqual(f("2700000"), "2.7M")
 
 
 class TestRender(Base):
     def test_rows(self):
         states = [{"name": "albis-brf", "src": "rsync://10.3.208.159/f/Konv/Albis/AlbisWin/BRIEFE",
                    "label": "läuft", "phase": "parallel", "progress": "412/980", "gb": "183.0 GB",
-                   "restarts": "0", "eta": "~2 T 3 h"},
+                   "restarts": "0", "eta": "02:03:00"},
                   {"name": "s3", "src": "rsync://192.168.2.3/e/X/BRIEFE", "label": "erledigt",
                    "phase": "done", "progress": "", "gb": "", "restarts": "2", "eta": ""}]
         rows = self.w2u.render_rows(states, {"albis-brf": "42 MB/s"})
         self.assertEqual(len(rows), 2)
         self.assertIn("albis-brf", rows[0])
         self.assertIn("10.3.208.159 f:/…/BRI", rows[0])
-        for st in ("wartet auf Neustart", "Einrichtungsfehler"):
+        for st in ("startet neu", "Konfig-Fehler"):
             row = self.w2u.render_rows([dict(states[0], label=st)], {})[0]
             self.assertIn(st, row)
         self.assertIn("412/980 183.0 GB 42 MB/s", rows[0])
-        self.assertIn("~2 T 3 h", rows[0])
+        self.assertIn("02:03:00", rows[0])
         self.assertIn("erledigt ✓", rows[1])
         self.assertEqual(len(rows[0]), len(rows[1]))
 
