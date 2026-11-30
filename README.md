@@ -206,6 +206,10 @@ w2u stop briefe ; w2u start briefe    # Stop bleibt auch nach Reboot gestoppt
   `chown -R` als Abschluss.
 - **Neue Dateien zuerst:** Vorgabe 365 Tage (`--neu-zuerst`). Was in diesem Zeitraum geändert
   wurde, kommt vor dem Archiv. Danach folgt der normale Lauf mit voller Prüfung.
+  Das Listing dieses Vorlaufs kennt die Größe jeder Datei. Damit wird die Hauptphase **nach Bytes**
+  zerlegt: Riesige Ordner werden weiter geteilt, die Chunks sind etwa gleich groß und die größten
+  laufen zuerst. So läuft am Ende nicht mehr stundenlang ein einzelner rsync (#17). Ohne Vorlauf
+  wird wie bisher nach Zahl der Einträge zerlegt.
 - **Während der Übertragung** zeigt `<ziel>/NAME` per Symlink auf den Zwischenordner. Die
   Dateien sind dort schon nutzbar.
 - **Restzeit (Spalte REST):** grob geschätzt aus den fertigen Chunks. Gerechnet wird über
