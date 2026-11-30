@@ -518,6 +518,13 @@ echo   Das listet die Laufwerke. Dann den gewuenschten Ordner holen, z.B.:
 echo     curl -fsSL -o /tmp/pull.sh https://raw.githubusercontent.com/7onnie/win2unix/main/pull.sh
 echo     bash /tmp/pull.sh rsync://IP/e/Archiv /ziel/
 echo.
+set "_HintIp=IP"
+if not "!_IpCnt!"=="0" (
+    for /f "usebackq delims=" %%I in ("w2u-ips.tmp") do if "!_HintIp!"=="IP" set "_HintIp=%%I"
+)
+echo   Oder als Dienst auf Linux ^(w2u: laeuft wochenlang, setzt selbst fort^):
+echo     w2u add NAME --ip !_HintIp! --pfad 'E:\Ordner\NAME' --ziel /opt/data/files --besitzer tomedo:tomedo --start
+echo.
 echo   Mehrere IPv4-Adressen oben heissen: mehrere Netzwerkkarten. Die nehmen,
 echo   die im selben Netz wie der Mac/Linux-Rechner liegt.
 echo.
