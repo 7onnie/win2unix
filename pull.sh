@@ -355,6 +355,20 @@ w2u_eta_sample() {
         return 0
     fi
     _Eta="$(w2u_eta "${_EtaT[0]}" "${_EtaD[0]}" "$_Now" "$_Done" "$_Total")"
+    # Zweite Schaetzung aus den letzten 10 Minuten; die langsamere gilt. Sonst
+    # zieht der Durchlauf schon kopierter Chunks nach einem Neustart die
+    # Schaetzung eine Stunde lang ins Optimistische (der Dienst startet nach
+    # jedem Verbindungsabbruch neu - das ist der Normalfall, nicht die Ausnahme).
+    local _J=0 _Short=""
+    while [ "$_J" -lt "${#_EtaT[@]}" ] && [ $((_Now - _EtaT[_J])) -gt "$_EtaWarmup" ]; do
+        _J=$((_J + 1))
+    done
+    if [ "$_J" -lt "${#_EtaT[@]}" ]; then
+        _Short="$(w2u_eta "${_EtaT[$_J]}" "${_EtaD[$_J]}" "$_Now" "$_Done" "$_Total")"
+    fi
+    if [ -n "$_Short" ] && [ -n "$_Eta" ] && [ "$_Short" -gt "$_Eta" ]; then
+        _Eta="$_Short"
+    fi
 }
 
 w2u_heartbeat_start() {
@@ -390,12 +404,12 @@ w2u_heartbeat_start() {
                     w2u_eta_sample "neu-zuerst|$_HbTotal" "$(date +%s)" "${_NewDone:-0}"
                     ;;
             esac
+            w2u_status "chunks_done=${_Done:-0}" "new_done=${_NewDone:-0}" \
+                "eta=$_Eta" "eta_at=$(date +%s)"
+            # du getrennt und danach: auf Millionen Dateien dauert es Minuten,
+            # und Zaehler und Restzeit sollen nicht darauf warten.
             if [ $((_Tick % 10)) -eq 0 ]; then
-                w2u_status "chunks_done=${_Done:-0}" "new_done=${_NewDone:-0}" \
-                    "eta=$_Eta" "eta_at=$(date +%s)" "kb_dst=$(w2u_dst_kb)"
-            else
-                w2u_status "chunks_done=${_Done:-0}" "new_done=${_NewDone:-0}" \
-                    "eta=$_Eta" "eta_at=$(date +%s)"
+                w2u_status "kb_dst=$(w2u_dst_kb)"
             fi
         done
     ) &
@@ -822,6 +836,7 @@ w2u_run_chunk() {
         # bewusst NICHT dazu - das soll wiederholt werden.
         case "$_Rc" in
             20|129|130|143)
+                printf '%s\t%s\n' "$_Name" "$_Rc" >> "${_ResultFile}.abort" 2>/dev/null
                 exit 255
                 ;;
         esac
@@ -950,9 +965,17 @@ w2u_run_list() {
     if printf 'x\n' | xargs -S 4096 -I {} true >/dev/null 2>&1; then
         _XargsRepl=( -S 4096 )      # BSD: hebt die 255-Byte-Grenze der -I-Ersetzung
     fi                              # GNU: kennt -S nicht und hat die Grenze nicht
+    rm -f "${_ResultFile}.abort"
     xargs -P "$_Jobs" ${_XargsRepl[@]+"${_XargsRepl[@]}"} -I {} "${BASH:-bash}" -c 'w2u_run_chunk "$1"' "w2u-worker:$_TmpDir" {} < "$_ListFile" || _Rc=$?
+    # Ein Worker wurde von aussen abgebrochen (Issue #14). Kam das Signal auch
+    # hier an (Ctrl-C, systemctl stop), hat der Trap den Lauf schon beendet.
+    # Sonst (nur ein rsync bekam es): abbrechen statt mit dem Sweep einstroemig
+    # weiterzumachen - als Dienst startet systemd neu, wieder parallel.
+    if [ -s "${_ResultFile}.abort" ]; then
+        w2u_die "rsync von aussen abgebrochen (Chunk/rc: $(head -n 1 "${_ResultFile}.abort" | tr '\t' '/')) - derselbe Aufruf setzt fort"
+    fi
     if [ "$_Rc" -ne 0 ]; then
-        w2u_warn "xargs endete mit rc $_Rc - w2u_run_chunk selbst liefert immer 0, also ist mindestens ein Worker vorzeitig gestorben. Bei Signal-Tod (z.B. OOM) und bei Exit 255 liest xargs die Liste danach NICHT weiter."
+        w2u_warn "xargs endete mit rc $_Rc - w2u_run_chunk liefert sonst immer 0 (Abbruch von aussen ist oben behandelt), also ist mindestens ein Worker vorzeitig gestorben. Bei Signal-Tod (z.B. OOM) und bei Exit 255 liest xargs die Liste danach NICHT weiter."
         # Der Abgleich gehoert hierher und nirgendwo sonst: dies ist die einzige
         # Stelle, die beides in der Hand hat - die Eingabeliste und
         # $_ResultFile. Ohne ihn endete ein Lauf, dessen Chunkliste ab Minute

@@ -128,6 +128,29 @@ w2u_eta_sample "parallel|100" 9600 40
 t_assert_eq "stockt" "$_Eta" "10 min ohne Fortschritt: stockt"
 w2u_eta_sample "parallel|100" 9900 46
 t_assert_eq "8100" "$_Eta" "Fenster ab der aeltesten Probe: 6 Chunks in 900 s, 54 offen"
+
+# Nach einem Neustart: schon kopierte Chunks rauschen durch (50 in 30 s), danach
+# echtes Tempo (1 Chunk je 120 s). Das volle Fenster waere viel zu optimistisch;
+# die Schaetzung nimmt das Langsamere aus vollem Fenster und letzten 10 Minuten.
+_EtaKey=""
+_EtaT=()
+_EtaD=()
+w2u_eta_sample "parallel|200" 0 0
+w2u_eta_sample "parallel|200" 30 50
+_T=150
+_D=50
+while [ "$_T" -le 1230 ]; do
+    _D=$((_D + 1))
+    w2u_eta_sample "parallel|200" "$_T" "$_D"
+    _T=$((_T + 120))
+done
+[ -n "$_Eta" ] && [ "$_Eta" -ge 15000 ] && _Ok=ja || _Ok=nein
+t_assert_eq "ja" "$_Ok" "Stoss nach Neustart: Schaetzung folgt dem echten Tempo (bekam ${_Eta:-leer} s, echt ~17000)"
+
+_EtaKey=""
+_EtaT=()
+_EtaD=()
+w2u_eta_sample "parallel|100" 9000 40
 w2u_eta_sample "neu-zuerst|7" 9930 1
 t_assert_eq "1" "${#_EtaT[@]}" "Phasenwechsel leert das Fenster"
 t_assert_eq "" "$_Eta" "nach Phasenwechsel: keine Schaetzung"

@@ -431,8 +431,11 @@ def job_state(name) -> dict:
     eta = ""
     if label == "läuft" and st.get("phase") in ETA_PHASES:
         try:
-            if now - int(st.get("eta_at", "")) <= STALE_SECS // 2:
+            if now - int(st.get("eta_at", "")) <= STALE_SECS:
                 eta = fmt_eta(st.get("eta", ""))
+                # Im Vorlauf gilt die Restzeit nur fuer die neuen Dateien.
+                if eta and st.get("phase") == "neu-zuerst":
+                    eta = "neu " + eta
         except ValueError:
             pass
     return {
@@ -473,8 +476,8 @@ def short_src(url: str, width: int) -> str:
 # ---------------------------------------------------------------------------
 # TUI
 # ---------------------------------------------------------------------------
-COLS = [("NAME", 14), ("QUELLE", 26), ("STATUS", 18), ("PHASE", 11), ("FORTSCHRITT", 28),
-        ("REST", 10), ("NEUSTARTS", 9)]
+COLS = [("NAME", 14), ("QUELLE", 22), ("STATUS", 20), ("PHASE", 11), ("FORTSCHRITT", 24),
+        ("REST", 11), ("NEUSTARTS", 9)]
 
 
 def render_rows(states: list, rates: dict) -> list:
@@ -483,7 +486,7 @@ def render_rows(states: list, rates: dict) -> list:
     for s in states:
         prog = " ".join(x for x in (s["progress"], s["gb"], rates.get(s["name"], "")) if x)
         label = s["label"] + (" ✓" if s["label"] == "erledigt" else "")
-        cells = [s["name"], short_src(s["src"], 26), label, s["phase"] or "–", prog or "–",
+        cells = [s["name"], short_src(s["src"], 22), label, s["phase"] or "–", prog or "–",
                  s.get("eta") or "–", s["restarts"]]
         rows.append("  ".join(str(c)[:w].ljust(w) for c, (_, w) in zip(cells, COLS)))
     return rows

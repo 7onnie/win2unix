@@ -308,6 +308,9 @@ class TestState(Base):
                   UnitFileState="enabled", ExecMainStatus=0)
         self.st(phase="parallel", chunks_total=10, chunks_done=4, eta=7200, eta_at=now, updated=now)
         self.assertEqual(self.w2u.job_state("j1")["eta"], "~2 h")
+        # im Vorlauf: Restzeit nur der neuen Dateien, so gekennzeichnet
+        self.st(phase="neu-zuerst", new_chunks=10, new_done=4, eta=7200, eta_at=now, updated=now)
+        self.assertEqual(self.w2u.job_state("j1")["eta"], "neu ~2 h")
         # veraltete Schaetzung (Herzschlag lange still): nichts anzeigen
         self.st(phase="parallel", chunks_total=10, chunks_done=4, eta=7200, eta_at=now - 900,
                 updated=now)
@@ -348,7 +351,10 @@ class TestRender(Base):
         rows = self.w2u.render_rows(states, {"albis-brf": "42 MB/s"})
         self.assertEqual(len(rows), 2)
         self.assertIn("albis-brf", rows[0])
-        self.assertIn("10.3.208.159 f:/…/BRIEFE", rows[0])
+        self.assertIn("10.3.208.159 f:/…/BRI", rows[0])
+        for st in ("wartet auf Neustart", "Einrichtungsfehler"):
+            row = self.w2u.render_rows([dict(states[0], label=st)], {})[0]
+            self.assertIn(st, row)
         self.assertIn("412/980 183.0 GB 42 MB/s", rows[0])
         self.assertIn("~2 T 3 h", rows[0])
         self.assertIn("erledigt ✓", rows[1])

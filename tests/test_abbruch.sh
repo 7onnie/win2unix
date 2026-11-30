@@ -123,7 +123,9 @@ t_assert_eq "nein" "$_Alive" "pull.sh ist 10 s nach Ctrl-C beendet"
 wait "$_Pid"
 _Rc=$?
 t_assert_rc 130 "$_Rc" "Ctrl-C: rc 130"
-sleep 2
+# Laenger als die Wiederholpause (_RetryPause=5): ein Worker, der den Chunk
+# wiederholen wollte, haette sich bis dahin gemeldet.
+sleep 8
 _Live=0
 while read -r _P; do
     kill -0 "$_P" 2>/dev/null && _Live=$((_Live + 1))
@@ -131,5 +133,30 @@ done < "$_TmpRoot/slowpids"
 t_assert_eq "0" "$_Live" "kein Worker-rsync laeuft mehr"
 t_assert_eq "2" "$(grep -c . "$_TmpRoot/slowpids")" "nach Ctrl-C startet kein neuer Chunk"
 kill -KILL -- "-$_Pid" 2>/dev/null
+
+# ---- Nur ein rsync bekommt das Signal (pull.sh selbst nicht) -----------------
+# Der Lauf darf nicht einstroemig im Sweep weitermachen, sondern endet mit rc 1;
+# als Dienst startet systemd ihn neu, wieder parallel.
+cat > "$_Stub/once20" <<EOF
+#!/bin/bash
+case " \$* " in
+    *" --files-from="*)
+        exit 20
+        ;;
+esac
+exec "$D_Bin" "\$@"
+EOF
+chmod +x "$_Stub/once20"
+_Z="$_TmpRoot/z2"
+mkdir -p "$_Z"
+_Out="$(bash "$_Root/pull.sh" --rsync "$_Stub/once20" --jobs 2 "$D_Url/A/NAME" "$_Z" 2>&1)"
+_Rc=$?
+t_assert_rc 1 "$_Rc" "einzelnes rsync rc 20: Lauf endet mit rc 1"
+t_assert_contains "$_Out" "von aussen abgebrochen" "Meldung nennt den Abbruch"
+case "$_Out" in
+    *"ERGEBNIS:"*) _Has=ja ;;
+    *) _Has=nein ;;
+esac
+t_assert_eq "nein" "$_Has" "kein Sweep, kein Urteil"
 
 t_summary
