@@ -48,7 +48,7 @@
 #                main                           der Ablauf, und nur er
 # ---------------------------------------------------------------------------
 
-W2U_VERSION="0.3.4"
+W2U_VERSION="0.3.5"
 
 # ---------- Konfiguration (Zero-Touch: alles hier, keine Rueckfragen) ----------
 _JobCnt=0              # 0 = Auto-Messung (Spec 5.4)
@@ -373,6 +373,11 @@ w2u_eta_sample() {
     local _Key="$1" _Now="$2" _Done="$3" _I _Total _Last
     _Eta=""
     _Total="${_Key##*|}"
+    # Gesamtzahl noch unbekannt (Vorlauf listet gerade die Quelle): nichts
+    # schaetzen - sonst meldete das Fenster nach 10 min "stockt".
+    case "$_Total" in
+        ''|0|*[!0-9]*) return 0 ;;
+    esac
     _Last=$(( ${#_EtaD[@]} - 1 ))
     if [ "$_Key" != "$_EtaKey" ] || { [ "$_Last" -ge 0 ] && [ "$_Done" -lt "${_EtaD[$_Last]}" ]; }; then
         _EtaKey="$_Key"

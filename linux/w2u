@@ -459,7 +459,7 @@ def job_state(name) -> dict:
         # Dateien), angezeigt mit der Zahl neuer Dateien.
         nt = st.get("new_total", "")
         progress = (f"neu {st.get('new_done', '0')}/{st.get('new_chunks', '?')} ({_short_num(nt)})"
-                    if nt else "")
+                    if nt else "liste Quelle …")
     eta = ""
     if label == "läuft" and st.get("phase") in ETA_PHASES:
         try:
