@@ -38,4 +38,14 @@ for _F in windows/START-RSYNC-SERVER.cmd README.md pull.sh; do
     t_assert_eq "nein" "$_Bad" "$_F empfiehlt nicht die bash -c \"\$(curl ...)\"-Form"
 done
 
+# Issue #6: ein ' oder ! im Ordnerpfad bricht die PowerShell-Literale bzw. die
+# verzoegerte Erweiterung. Beide Skripte pruefen das VOR setlocal.
+for _F in START-RSYNC-SERVER.cmd STOP-RSYNC-SERVER.cmd; do
+    _Chk="$(awk '/findstr \/C:"!" \/C:"\x27"/ { f = NR } /^setlocal/ { s = NR } END { print (f > 0 && s > 0 && f < s) ? "ja" : "nein" }' "$_Root/windows/$_F")"
+    t_assert_eq "ja" "$_Chk" "$_F: Pfadpruefung auf ! und ' steht vor setlocal"
+    _Crlf="$(LC_ALL=C grep -c $'\r$' "$_Root/windows/$_F")"
+    _Lines="$(wc -l < "$_Root/windows/$_F" | tr -d ' ')"
+    t_assert_eq "$_Lines" "$_Crlf" "$_F: alle Zeilen mit CRLF"
+done
+
 t_summary
