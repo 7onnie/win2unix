@@ -182,6 +182,15 @@ w2u stop briefe ; w2u start briefe    # Stop bleibt auch nach Reboot gestoppt
   wurde, kommt vor dem Archiv. Danach folgt der normale Lauf mit voller Prüfung.
 - **Während der Übertragung** zeigt `<ziel>/NAME` per Symlink auf den Zwischenordner. Die
   Dateien sind dort schon nutzbar.
+- **Restzeit (Spalte REST):** grob geschätzt aus den fertigen Chunks. Gerechnet wird über
+  die letzte Stunde und die letzten 10 Minuten, angezeigt wird die längere Zeit. So zieht der
+  schnelle Durchlauf schon kopierter Chunks nach einem Neustart die Zahl nicht ins Optimistische.
+  - In den ersten 10 Minuten nach einem Start steht noch nichts da.
+  - `neu ~3 h` gilt nur für den Vorlauf „neue Dateien zuerst“. Danach kommt die Hauptphase.
+  - Die Zahl gilt bis zum Ende der parallelen Phase. Sweep und Prüfung kommen obendrauf und
+    zeigen keine Restzeit.
+  - „stockt“ heißt: 10 Minuten lang kein Chunk fertig. Ein einzelner riesiger Ordner kann
+    das auch sein.
 - **Fehler:**
   - Verbindungsabbrüche werden alle 2 Minuten neu versucht, ohne Obergrenze.
   - Einrichtungsfehler (falsche URL, unbekannter Benutzer) stoppen sofort.

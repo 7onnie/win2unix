@@ -301,18 +301,62 @@ class TestState(Base):
         self.assertEqual(s["gb"], "2.0 GB")
 
 
+    def test_eta_only_while_running_and_fresh(self):
+        import time
+        now = int(time.time())
+        self.show("j1", ActiveState="active", SubState="running", NRestarts=0,
+                  UnitFileState="enabled", ExecMainStatus=0)
+        self.st(phase="parallel", chunks_total=10, chunks_done=4, eta=7200, eta_at=now, updated=now)
+        self.assertEqual(self.w2u.job_state("j1")["eta"], "~2 h")
+        # im Vorlauf: Restzeit nur der neuen Dateien, so gekennzeichnet
+        self.st(phase="neu-zuerst", new_chunks=10, new_done=4, eta=7200, eta_at=now, updated=now)
+        self.assertEqual(self.w2u.job_state("j1")["eta"], "neu ~2 h")
+        # veraltete Schaetzung (Herzschlag lange still): nichts anzeigen
+        self.st(phase="parallel", chunks_total=10, chunks_done=4, eta=7200, eta_at=now - 900,
+                updated=now)
+        self.assertEqual(self.w2u.job_state("j1")["eta"], "")
+        # Phase ohne Schaetzung (Sweep/Verify): nichts anzeigen
+        self.st(phase="sweep", eta=7200, eta_at=now, updated=now)
+        self.assertEqual(self.w2u.job_state("j1")["eta"], "")
+        # gestoppter Dienst: nichts anzeigen
+        self.show("j1", ActiveState="inactive", SubState="dead", NRestarts=0,
+                  UnitFileState="disabled", ExecMainStatus=0)
+        self.st(phase="parallel", chunks_total=10, chunks_done=4, eta=7200, eta_at=now, updated=now)
+        self.assertEqual(self.w2u.job_state("j1")["eta"], "")
+
+
+class TestEtaFormat(Base):
+    def test_fmt(self):
+        f = self.w2u.fmt_eta
+        self.assertEqual(f(""), "")
+        self.assertEqual(f("abc"), "")
+        self.assertEqual(f("stockt"), "stockt")
+        self.assertEqual(f("0"), "~1 min")
+        self.assertEqual(f("59"), "~1 min")
+        self.assertEqual(f("1500"), "~25 min")
+        self.assertEqual(f("3600"), "~1 h")
+        self.assertEqual(f("5400"), "~1 h 30 min")
+        self.assertEqual(f("86400"), "~1 T")
+        self.assertEqual(f(str(2 * 86400 + 3 * 3600 + 59)), "~2 T 3 h")
+        self.assertEqual(f(str(400 * 86400)), "> 99 T")
+
+
 class TestRender(Base):
     def test_rows(self):
         states = [{"name": "albis-brf", "src": "rsync://10.3.208.159/f/Konv/Albis/AlbisWin/BRIEFE",
                    "label": "läuft", "phase": "parallel", "progress": "412/980", "gb": "183.0 GB",
-                   "restarts": "0"},
+                   "restarts": "0", "eta": "~2 T 3 h"},
                   {"name": "s3", "src": "rsync://192.168.2.3/e/X/BRIEFE", "label": "erledigt",
-                   "phase": "done", "progress": "", "gb": "", "restarts": "2"}]
+                   "phase": "done", "progress": "", "gb": "", "restarts": "2", "eta": ""}]
         rows = self.w2u.render_rows(states, {"albis-brf": "42 MB/s"})
         self.assertEqual(len(rows), 2)
         self.assertIn("albis-brf", rows[0])
-        self.assertIn("10.3.208.159 f:/…/BRIEFE", rows[0])
+        self.assertIn("10.3.208.159 f:/…/BRI", rows[0])
+        for st in ("wartet auf Neustart", "Einrichtungsfehler"):
+            row = self.w2u.render_rows([dict(states[0], label=st)], {})[0]
+            self.assertIn(st, row)
         self.assertIn("412/980 183.0 GB 42 MB/s", rows[0])
+        self.assertIn("~2 T 3 h", rows[0])
         self.assertIn("erledigt ✓", rows[1])
         self.assertEqual(len(rows[0]), len(rows[1]))
 

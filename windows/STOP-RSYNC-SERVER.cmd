@@ -9,6 +9,18 @@
 :: Bleibt bewusst stehen (die Maschine wird verschrottet): Firewall-Regel und
 :: Energieeinstellungen.
 :: ===========================================================================
+:: Ein ! im Pfad frisst die verzoegerte Erweiterung bei jedem %~dp0, ein ' bricht
+:: das PowerShell-'%~f0' der Rechte-Anfrage (Issue #6). Geprueft wird VOR
+:: setlocal, solange ! noch ein gewoehnliches Zeichen ist.
+echo "%~dp0" | findstr /C:"!" /C:"'" >nul
+if not errorlevel 1 (
+    echo.
+    echo  [!] Der Ordnerpfad enthaelt ! oder ' - damit funktioniert dieses Skript nicht.
+    echo      Den Ordner umbenennen oder z.B. nach C:\win2unix\ kopieren.
+    echo.
+    pause
+    exit /b 1
+)
 setlocal EnableExtensions EnableDelayedExpansion
 title win2unix - rsync-Server beenden
 cd /d "%~dp0" 2>nul

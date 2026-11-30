@@ -48,7 +48,7 @@
 #                main                           der Ablauf, und nur er
 # ---------------------------------------------------------------------------
 
-W2U_VERSION="0.3.0"
+W2U_VERSION="0.3.1"
 
 # ---------- Konfiguration (Zero-Touch: alles hier, keine Rueckfragen) ----------
 _JobCnt=0              # 0 = Auto-Messung (Spec 5.4)
@@ -196,6 +196,13 @@ w2u_die()  {
     exit 1
 }
 
+# Fehler, die ein Mensch beheben muss: Exit 3, damit systemd nicht alle zwei
+# Minuten neu startet (RestartPreventExitStatus=3, w2u zeigt "Einrichtungsfehler").
+w2u_die_setup() {
+    _Parsing=1
+    w2u_die "$@"
+}
+
 w2u_usage() {
     cat >&2 <<'EOF'
 Aufruf: pull.sh [Optionen] rsync://<WIN-IP>/<modul>/<pfad> <zielverzeichnis>
@@ -298,26 +305,127 @@ w2u_status() {
 # 5 min die belegten KB am Ziel (du ist auf Millionen Dateien teuer). Laeuft als
 # Hintergrundprozess bis w2u_cleanup ihn beendet. So sieht die TUI auch in
 # langen Phasen (ein Sweep ueber Stunden), dass der Lauf lebt.
+#
+# Restzeit: aus einem gleitenden Fenster der letzten 60 Minuten, nicht aus dem
+# Schnitt seit Phasenbeginn. Nach einem Neustart rauschen die schon kopierten
+# Chunks in Sekunden durch (rsync ueberspringt sie); ein Gesamtschnitt waere
+# dann tagelang zu optimistisch. Chunks sind ungleich gross - die Schaetzung ist
+# grob und wird in der TUI mit "~" angezeigt. Nur im Vorlauf und in der
+# parallelen Phase; Sweep und Verify haben keinen Zaehler. Erst wenn das Fenster
+# 10 Minuten umspannt, gibt es eine Zahl; ohne Fortschritt ueber diese Spanne
+# "stockt" (ein riesiger Chunk kann das auch sein - die TUI sagt nur, was sie sieht).
+_EtaWindow=3600
+_EtaWarmup=600
+
+# w2u_eta T_alt D_alt T_jetzt D_jetzt Gesamt -> Sekunden bis fertig, oder leer.
+w2u_eta() {
+    local _TOld="$1" _DOld="$2" _TNow="$3" _DNow="$4" _Total="$5"
+    case "$_TOld$_DOld$_TNow$_DNow$_Total" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    [ -n "$_Total" ] && [ -n "$_DNow" ] || return 0
+    if [ "$_DNow" -ge "$_Total" ]; then
+        echo 0
+        return 0
+    fi
+    [ "$_TNow" -gt "$_TOld" ] || return 0
+    [ "$_DNow" -gt "$_DOld" ] || return 0
+    echo $(( (_Total - _DNow) * (_TNow - _TOld) / (_DNow - _DOld) ))
+}
+
+# w2u_eta_sample SCHLUESSEL ZEIT ERLEDIGT. Fenster in _EtaT/_EtaD; _Eta ist danach
+# die Schaetzung oder leer. Der Schluessel ist "phase|gesamt": wechselt er oder
+# faellt der Zaehler, beginnt das Fenster neu.
+w2u_eta_sample() {
+    local _Key="$1" _Now="$2" _Done="$3" _I _Total _Last
+    _Eta=""
+    _Total="${_Key##*|}"
+    _Last=$(( ${#_EtaD[@]} - 1 ))
+    if [ "$_Key" != "$_EtaKey" ] || { [ "$_Last" -ge 0 ] && [ "$_Done" -lt "${_EtaD[$_Last]}" ]; }; then
+        _EtaKey="$_Key"
+        _EtaT=()
+        _EtaD=()
+    fi
+    _EtaT[${#_EtaT[@]}]="$_Now"
+    _EtaD[${#_EtaD[@]}]="$_Done"
+    _I=0
+    while [ "$_I" -lt "${#_EtaT[@]}" ] && [ $((_Now - _EtaT[_I])) -gt "$_EtaWindow" ]; do
+        _I=$((_I + 1))
+    done
+    if [ "$_I" -gt 0 ]; then
+        _EtaT=( "${_EtaT[@]:$_I}" )
+        _EtaD=( "${_EtaD[@]:$_I}" )
+    fi
+    [ $((_Now - _EtaT[0])) -ge "$_EtaWarmup" ] || return 0
+    case "$_Total" in
+        ''|*[!0-9]*) ;;
+        *)
+            if [ "$_Done" -ge "$_Total" ]; then
+                _Eta=0
+                return 0
+            fi
+            ;;
+    esac
+    if [ "$_Done" -le "${_EtaD[0]}" ]; then
+        _Eta="stockt"
+        return 0
+    fi
+    _Eta="$(w2u_eta "${_EtaT[0]}" "${_EtaD[0]}" "$_Now" "$_Done" "$_Total")"
+    # Zweite Schaetzung aus den letzten 10 Minuten; die langsamere gilt. Sonst
+    # zieht der Durchlauf schon kopierter Chunks nach einem Neustart die
+    # Schaetzung eine Stunde lang ins Optimistische (der Dienst startet nach
+    # jedem Verbindungsabbruch neu - das ist der Normalfall, nicht die Ausnahme).
+    local _J=0 _Short=""
+    while [ "$_J" -lt "${#_EtaT[@]}" ] && [ $((_Now - _EtaT[_J])) -gt "$_EtaWarmup" ]; do
+        _J=$((_J + 1))
+    done
+    if [ "$_J" -lt "${#_EtaT[@]}" ]; then
+        _Short="$(w2u_eta "${_EtaT[$_J]}" "${_EtaD[$_J]}" "$_Now" "$_Done" "$_Total")"
+    fi
+    if [ -n "$_Short" ] && [ -n "$_Eta" ] && [ "$_Short" -gt "$_Eta" ]; then
+        _Eta="$_Short"
+    fi
+}
+
 w2u_heartbeat_start() {
     [ -n "$_StatusFile" ] || return 0
     (
         set +e
         _Tick=0
-        while sleep 30; do
+        _EtaKey=""
+        _EtaT=()
+        _EtaD=()
+        while sleep "${W2U_HEARTBEAT_SECS:-30}"; do
             # $$ ist im Subshell der Hauptprozess. Ist er tot (kill -9), darf
             # der Herzschlag nicht weiter "lebt" melden.
             kill -0 $$ 2>/dev/null || exit 0
             _Tick=$((_Tick + 1))
-            _Done=""
-            if [ -n "$_ResultFile" ] && [ -f "$_ResultFile" ]; then
-                _Done="$(grep -c . "$_ResultFile" 2>/dev/null)"
-            fi
+            # Der Pfad direkt, nicht $_ResultFile: diese Subshell startet vor dem
+            # Preflight, _ResultFile wird erst danach gesetzt und waere hier
+            # fuer immer leer (Review-Fund: chunks_done blieb 0, REST "stockt").
+            _Done="$(grep -c . "$_TmpDir/results" 2>/dev/null)" || _Done=""
             # Vorlauf "neue Dateien zuerst": eigene Ergebnisdatei, eigener Zaehler.
             _NewDone="$(grep -c . "$_TmpDir/results.newfirst" 2>/dev/null)" || _NewDone=""
+            # Phase und Gesamtzahl setzt der Hauptprozess NACH dem Start dieser
+            # Subshell - sie stehen nur in der Statusdatei.
+            _HbPhase="$(sed -n 's/^phase=//p' "$_StatusFile" 2>/dev/null | tail -n 1)"
+            _Eta=""
+            case "$_HbPhase" in
+                parallel)
+                    _HbTotal="$(sed -n 's/^chunks_total=//p' "$_StatusFile" 2>/dev/null | tail -n 1)"
+                    w2u_eta_sample "parallel|$_HbTotal" "$(date +%s)" "${_Done:-0}"
+                    ;;
+                neu-zuerst)
+                    _HbTotal="$(sed -n 's/^new_chunks=//p' "$_StatusFile" 2>/dev/null | tail -n 1)"
+                    w2u_eta_sample "neu-zuerst|$_HbTotal" "$(date +%s)" "${_NewDone:-0}"
+                    ;;
+            esac
+            w2u_status "chunks_done=${_Done:-0}" "new_done=${_NewDone:-0}" \
+                "eta=$_Eta" "eta_at=$(date +%s)"
+            # du getrennt und danach: auf Millionen Dateien dauert es Minuten,
+            # und Zaehler und Restzeit sollen nicht darauf warten.
             if [ $((_Tick % 10)) -eq 0 ]; then
-                w2u_status "chunks_done=${_Done:-0}" "new_done=${_NewDone:-0}" "kb_dst=$(w2u_dst_kb)"
-            else
-                w2u_status "chunks_done=${_Done:-0}" "new_done=${_NewDone:-0}"
+                w2u_status "kb_dst=$(w2u_dst_kb)"
             fi
         done
     ) &
@@ -460,6 +568,90 @@ w2u_remote_list() {
 # ein Arbeitspaket und liesse den gesamten Unterbaum still aus der Arbeitsliste
 # fallen. Genau der Fehler, gegen den Task 3 gehaertet wurde. Eine Umleitung
 # erzeugt keine Subshell, das exit aus w2u_die beendet damit den ganzen Lauf.
+# Issue #5: Ausschluesse schon in der Zerlegung. Sonst steigt sie in
+# ausgeschlossene Ordner hinab, und ein unlesbarer Altbestand, den die Worker
+# ohnehin nie anfassen, beendet per w2u_die den ganzen Lauf.
+#
+# Nachgebildet wird rsyncs Regel "die erste passende Regel gewinnt", Ebene fuer
+# Ebene - genau so, wie rsync beim Hinabsteigen jeden Pfadteil prueft. Sicher
+# nachbildbar sind Muster OHNE inneren Schraegstrich (rsync vergleicht sie mit
+# jedem einzelnen Pfadteil), mit "- "/"+ ", Ordner-Suffix "/" und - nur auf der
+# obersten Ebene - fuehrendem "/". Alles andere (Muster mit "/", Modifikatoren
+# wie "-!", Backslash-Escapes) ist "unbekannt": erreicht die Pruefung eine
+# solche Regel, bevor etwas gepasst hat, wird NICHT ausgeschlossen. Die
+# Zerlegung listet dann eben mehr, wie bisher. "!" leert die Liste wie bei
+# rsync. Sicherheitsnetz in jedem Fall: der Sweep laeuft mit dem echten Filter
+# ueber den ganzen Baum.
+_DecRPat=()
+_DecRKind=()     # ex | in | unk
+_DecRDir=()      # 1 = nur Ordner
+_DecRTop=()      # 1 = verankert, nur oberste Ebene
+w2u_decomp_excl_load() {
+    local _File="$1" _Line _Pat _Kind _Dir _Top
+    _DecRPat=()
+    _DecRKind=()
+    _DecRDir=()
+    _DecRTop=()
+    [ -n "$_File" ] && [ -r "$_File" ] || return 0
+    while IFS= read -r _Line || [ -n "$_Line" ]; do
+        _Line="${_Line%$'\r'}"
+        case "$_Line" in
+            ''|'#'*|';'*) continue ;;
+            '!')
+                _DecRPat=()
+                _DecRKind=()
+                _DecRDir=()
+                _DecRTop=()
+                continue
+                ;;
+        esac
+        _Kind=ex
+        _Pat="$_Line"
+        case "$_Pat" in
+            '- '*) _Pat="${_Pat#- }" ;;
+            '+ '*) _Pat="${_Pat#+ }"; _Kind=in ;;
+            '+'*|'-'*|'!'*) _Kind=unk ;;
+        esac
+        _Dir=0
+        _Top=0
+        case "$_Pat" in
+            */) _Pat="${_Pat%/}"; _Dir=1 ;;
+        esac
+        case "$_Pat" in
+            /*) _Pat="${_Pat#/}"; _Top=1 ;;
+        esac
+        # "**" vergleicht rsync mit dem GANZEN Pfad, auch ohne "/".
+        case "$_Pat" in
+            ''|*/*|*\\*|*'**'*) _Kind=unk ;;
+        esac
+        _DecRPat[${#_DecRPat[@]}]="$_Pat"
+        _DecRKind[${#_DecRKind[@]}]="$_Kind"
+        _DecRDir[${#_DecRDir[@]}]="$_Dir"
+        _DecRTop[${#_DecRTop[@]}]="$_Top"
+    done < "$_File"
+    return 0
+}
+
+# w2u_decomp_excluded NAME TYP(d|f) OBERSTE(1|0) -> rc 0 = sicher ausgeschlossen.
+w2u_decomp_excluded() {
+    local _Name="$1" _Type="$2" _AtTop="$3" _I=0
+    while [ "$_I" -lt "${#_DecRPat[@]}" ]; do
+        [ "${_DecRKind[$_I]}" = "unk" ] && return 1
+        if { [ "${_DecRDir[$_I]}" -eq 0 ] || [ "$_Type" = "d" ]; } \
+           && { [ "${_DecRTop[$_I]}" -eq 0 ] || [ "$_AtTop" -eq 1 ]; }; then
+            # shellcheck disable=SC2254
+            case "$_Name" in
+                ${_DecRPat[$_I]})
+                    [ "${_DecRKind[$_I]}" = "ex" ] && return 0
+                    return 1
+                    ;;
+            esac
+        fi
+        _I=$((_I + 1))
+    done
+    return 1
+}
+
 w2u_decompose() {
     local _Base="$1" _Threshold="$2" _OutFile="$3"
     [ -n "$_TmpDir" ] || w2u_die "w2u_decompose ohne gesetztes _TmpDir aufgerufen"
@@ -476,6 +668,10 @@ w2u_decompose() {
     : > "$_OutFile"
     printf '\n' > "$_Cur"          # eine leere Zeile = die Wurzel selbst
     local _CurCnt=1
+    w2u_decomp_excl_load "$_ExcludeFrom"
+    if [ "${#_DecRPat[@]}" -gt 0 ]; then
+        w2u_log "Zerlegung beachtet die Ausschluesse aus $_ExcludeFrom (${#_DecRPat[@]} Regeln)"
+    fi
 
     while : ; do
         local _WorkCnt
@@ -486,15 +682,23 @@ w2u_decompose() {
         fi
 
         : > "$_Next"
-        local _AnyDir=0 _Rel _Type _Name _Path _EntryCnt
+        local _AnyDir=0 _Rel _Type _Name _Path _EntryCnt _AtTop
         while IFS= read -r _Rel; do
             # "< /dev/null": stdin dieser Schleife ist $_Cur. Ohne die Umleitung
             # erbte rsync diesen Deskriptor und koennte Verzeichniszeilen
             # wegfressen - dieselbe Klasse Fehler, vor der der Skriptkopf warnt.
             w2u_remote_list "$_Base" "$_Rel" > "$_ListFile" < /dev/null
+            _AtTop=0
+            [ -n "$_Rel" ] || _AtTop=1
             _EntryCnt=0
             while IFS="$_Tab" read -r _Type _Name; do
                 [ -n "$_Name" ] || continue
+                # Ausgeschlossenes zaehlt nicht mit: ein Ordner, in dem NUR
+                # Ausgeschlossenes liegt, wird so selbst ein Arbeitspaket
+                # (der Worker legt ihn an, mit demselben Filter).
+                if [ "${#_DecRPat[@]}" -gt 0 ] && w2u_decomp_excluded "$_Name" "$_Type" "$_AtTop"; then
+                    continue
+                fi
                 _EntryCnt=$((_EntryCnt + 1))
                 if [ -n "$_Rel" ]; then
                     _Path="$_Rel/$_Name"
@@ -688,8 +892,15 @@ w2u_chunk() {
 #    garantiert.
 w2u_run_chunk() {
     local _ChunkFile="$1"
-    local _Name _Try=1 _Rc=255
+    local _Name _Try=1 _Rc=255 _LogName
     _Name="$(basename "$_ChunkFile")"
+    # Der Vorlauf "neue Dateien zuerst" zerlegt in dieselben Namen (chunk.aaaa
+    # ...) wie die Hauptphase - ohne eigenes Praefix ueberschriebe die eine die
+    # Logs der anderen. Die Ergebniszeile behaelt den Chunknamen.
+    _LogName="$_Name"
+    case "$_ChunkFile" in
+        */newchunks/*) _LogName="neu-$_Name" ;;
+    esac
 
     # ACHTUNG: "$(printf '\n')" waere hier eine Falle - Kommandosubstitution
     # entfernt ALLE abschliessenden Newlines, das Ergebnis ist eine leere
@@ -733,8 +944,21 @@ w2u_run_chunk() {
 
     while [ "$_Try" -le "$_MaxRetry" ]; do
         _Rc=0
-        "$_RsyncBin" "${_Args[@]}" "${_ParSrc%/}/" "${_ParDst%/}/" > "$_LogDir/$_Name.$_Try.log" 2>&1 || _Rc=$?
+        "$_RsyncBin" "${_Args[@]}" "${_ParSrc%/}/" "${_ParDst%/}/" > "$_LogDir/$_LogName.$_Try.log" 2>&1 || _Rc=$?
         [ "$_Rc" -eq 0 ] && break
+        # Abbruch von aussen (Issue #14): rsync beendet sich auf SIGINT/SIGTERM
+        # mit rc 20, stirbt also nicht AM Signal - die Huelle haelt es sonst fuer
+        # einen gewoehnlichen Fehlschlag und wiederholt. 129/130/143: rsync
+        # selbst starb an HUP/INT/TERM. Keine Wiederholung, keine Ergebniszeile
+        # (der Chunk gilt als nicht uebertragen), und Exit 255 haelt xargs an:
+        # es liest danach keine weiteren Chunks. 137 (SIGKILL, z.B. OOM) zaehlt
+        # bewusst NICHT dazu - das soll wiederholt werden.
+        case "$_Rc" in
+            20|129|130|143)
+                printf '%s\t%s\n' "$_Name" "$_Rc" >> "${_ResultFile}.abort" 2>/dev/null
+                exit 255
+                ;;
+        esac
         [ "$_Try" -lt "$_MaxRetry" ] && sleep $((_RetryPause * _Try))
         _Try=$((_Try + 1))
     done
@@ -816,6 +1040,18 @@ w2u_run_chunk() {
 # Homebrew-bash seine Worker mit /bin/bash, importierte das Kind die Funktionen
 # nicht und kein einziger Chunk wuerde uebertragen. $BASH ist derselbe
 # Interpreter wie der laufende und laesst die Frage nicht aufkommen.
+# Beendet die Worker DIESES Laufs (erkannt am TMP-Pfad im argv, siehe
+# w2u_stage_lock) samt ihrer rsync-Kinder.
+w2u_kill_workers() {
+    local _Pids
+    _Pids="$(ps -ww -A -o pid= -o args= 2>/dev/null \
+        | W2U_PAT="$_TmpDir" awk -v _Me="$$" 'index($0, ENVIRON["W2U_PAT"]) > 0 && $1 != _Me { printf "%s ", $1 }')" || _Pids=""
+    [ -n "$_Pids" ] || return 0
+    # shellcheck disable=SC2086
+    kill -TERM $_Pids 2>/dev/null || true
+    return 0
+}
+
 w2u_run_list() {
     local _ListFile="$1" _Jobs="$2" _Rc=0 _Missing="" _MissCnt=0 _Done=""
     local _XargsRepl
@@ -860,9 +1096,21 @@ w2u_run_list() {
     if printf 'x\n' | xargs -S 4096 -I {} true >/dev/null 2>&1; then
         _XargsRepl=( -S 4096 )      # BSD: hebt die 255-Byte-Grenze der -I-Ersetzung
     fi                              # GNU: kennt -S nicht und hat die Grenze nicht
+    rm -f "${_ResultFile}.abort"
     xargs -P "$_Jobs" ${_XargsRepl[@]+"${_XargsRepl[@]}"} -I {} "${BASH:-bash}" -c 'w2u_run_chunk "$1"' "w2u-worker:$_TmpDir" {} < "$_ListFile" || _Rc=$?
+    # Ein Worker wurde von aussen abgebrochen (Issue #14). Kam das Signal auch
+    # hier an (Ctrl-C, systemctl stop), hat der Trap den Lauf schon beendet.
+    # Sonst (nur ein rsync bekam es): abbrechen statt mit dem Sweep einstroemig
+    # weiterzumachen - als Dienst startet systemd neu, wieder parallel.
+    if [ -s "${_ResultFile}.abort" ]; then
+        # xargs wartet nach Exit 255 nicht auf die anderen Worker. Ohne
+        # Dienst (keine cgroup, die systemd abraeumt) schrieben sie sonst
+        # neben dem naechsten Lauf weiter.
+        w2u_kill_workers
+        w2u_die "rsync von aussen abgebrochen (Chunk/rc: $(head -n 1 "${_ResultFile}.abort" | tr '\t' '/')) - derselbe Aufruf setzt fort"
+    fi
     if [ "$_Rc" -ne 0 ]; then
-        w2u_warn "xargs endete mit rc $_Rc - w2u_run_chunk selbst liefert immer 0, also ist mindestens ein Worker vorzeitig gestorben. Bei Signal-Tod (z.B. OOM) und bei Exit 255 liest xargs die Liste danach NICHT weiter."
+        w2u_warn "xargs endete mit rc $_Rc - w2u_run_chunk liefert sonst immer 0 (Abbruch von aussen ist oben behandelt), also ist mindestens ein Worker vorzeitig gestorben. Bei Signal-Tod (z.B. OOM) und bei Exit 255 liest xargs die Liste danach NICHT weiter."
         # Der Abgleich gehoert hierher und nirgendwo sonst: dies ist die einzige
         # Stelle, die beides in der Hand hat - die Eingabeliste und
         # $_ResultFile. Ohne ihn endete ein Lauf, dessen Chunkliste ab Minute
@@ -2090,10 +2338,10 @@ w2u_einstroemig() {
     fi
     if [ "$_DryRun" -eq 0 ]; then
         if [ "$_DoVerify" -eq 0 ]; then
-            w2u_die "Diese Aufrufform uebertraegt einstroemig ($_Grund), es gibt also keine Chunk-Buchfuehrung. Zusammen mit --no-verify bliebe KEINE bindende Beweisschicht - der Bericht koennte nur FAIL melden. Entweder --no-verify weglassen, oder parallel uebertragen: $_Weg"
+            w2u_die_setup "Diese Aufrufform uebertraegt einstroemig ($_Grund), es gibt also keine Chunk-Buchfuehrung. Zusammen mit --no-verify bliebe KEINE bindende Beweisschicht - der Bericht koennte nur FAIL melden. Entweder --no-verify weglassen, oder parallel uebertragen: $_Weg"
         fi
         if [ -n "$_ExcludeFrom" ]; then
-            w2u_die "Diese Aufrufform uebertraegt einstroemig ($_Grund), es gibt also keine Chunk-Buchfuehrung; mit --exclude-from ist zugleich der Dateizahl-Vergleich nur orientierend. Es bliebe keine bindende Beweisschicht, der Lauf endete zwangslaeufig mit FAIL. Parallel uebertragen, dann traegt die Chunk-Buchfuehrung das Urteil auch mit Ausschluessen: $_Weg"
+            w2u_die_setup "Diese Aufrufform uebertraegt einstroemig ($_Grund), es gibt also keine Chunk-Buchfuehrung; mit --exclude-from ist zugleich der Dateizahl-Vergleich nur orientierend. Es bliebe keine bindende Beweisschicht, der Lauf endete zwangslaeufig mit FAIL. Parallel uebertragen, dann traegt die Chunk-Buchfuehrung das Urteil auch mit Ausschluessen: $_Weg"
         fi
     fi
     w2u_warn "Diese Aufrufform uebertraegt EINSTROEMIG, nicht parallel: $_Grund. Der Transfer laeuft vollstaendig und wird verifiziert, dauert aber laenger. Weil es ohne Zerlegung keine Chunk-Buchfuehrung gibt, haengt das Urteil allein am Dateizahl-Vergleich - laesst der sich nicht ermitteln, meldet der Bericht FAIL. $_Weg"
@@ -2674,11 +2922,58 @@ w2u_stage_recover() {
         rmdir "$_DstRoot" || w2u_die "leeres Ziel $_DstRoot liess sich nicht entfernen - der Bestand bleibt im Zwischenordner $_StageLeaf"
     fi
     if [ -e "$_DstRoot" ] || [ -L "$_DstRoot" ]; then
-        w2u_die "Zwischenordner $_StageLeaf UND Ziel $_DstRoot haben beide Inhalt. Es wird NICHTS zusammengefuehrt oder geloescht. Beide ansehen, von Hand zu einem Bestand machen (der Zwischenordner stammt aus einem abgebrochenen Lauf), den Zwischenordner $_StageDir entfernen und denselben Aufruf wiederholen."
+        w2u_die_setup "Zwischenordner $_StageLeaf UND Ziel $_DstRoot haben beide Inhalt. Es wird NICHTS zusammengefuehrt oder geloescht. Beide ansehen, von Hand zu einem Bestand machen (der Zwischenordner stammt aus einem abgebrochenen Lauf), den Zwischenordner $_StageDir entfernen und denselben Aufruf wiederholen."
     fi
     mv "$_StageLeaf" "$_DstRoot" || w2u_die "Zwischenordner $_StageLeaf liess sich nicht nach $_DstRoot zurueckbenennen - nichts weiter veraendert"
     w2u_log "Zwischenordner aus einem abgebrochenen Lauf zurueckgeholt: $_StageLeaf -> $_DstRoot"
     w2u_stage_prune
+}
+
+# #10 M2: Liegt im Zwischenordner noch etwas, nachdem der eigene Bestand
+# zurueckgeholt ist, stammt es von einem Lauf mit ANDEREM Quellpfad (unter
+# Windows z.B. andere Schreibweise desselben Ordners). Frueher: alles neu
+# uebertragen, der alte Teilbestand blieb mit einer Warnung liegen. Jetzt:
+# Abbruch, nichts angefasst - zusammenfuehren kann nur ein Mensch.
+w2u_stage_foreign() {
+    local _Dir _List
+    [ "$_Stage" -eq 1 ] || return 0
+    [ -e "$_StageDir" ] || return 0
+    # Pruef- und Trockenlauf veraendern nichts, auch keine leeren Ordner.
+    if [ "$_VerifyOnly" -eq 1 ] || [ "$_DryRun" -eq 1 ]; then
+        return 0
+    fi
+    # Die eigene leere Kette (z.B. nach einem Absturz direkt nach "mkdir -p")
+    # zaehlt nicht.
+    _Dir="${_StageLeaf}"
+    while [ "$_Dir" != "$_StageDir" ] && [ -n "$_Dir" ]; do
+        rmdir "$_Dir" 2>/dev/null || true
+        _Dir="${_Dir%/*}"
+    done
+    rmdir "$_StageDir" 2>/dev/null || true
+    [ -e "$_StageDir" ] || return 0
+    _List="$(cd "$_StageDir" 2>/dev/null && find . -mindepth 1 -type d 2>/dev/null \
+        | awk '{ sub(/^\.\//, ""); print }' | sort | tail -n 3 | tr '\n' ' ')"
+    w2u_die_setup "Im Zwischenordner $_StageDir liegt ein Bestand eines Laufs mit ANDEREM Quellpfad: ${_List% }. Er gehoert nicht zu '$_SrcPrefix' und wird nicht angefasst. Gehoert er zu diesem Ziel (andere Schreibweise desselben Windows-Ordners): von Hand nach $_DstRoot verschieben, dann $_StageDir entfernen und denselben Aufruf wiederholen. Sonst nur $_StageDir entfernen."
+}
+
+# #10 M4: Laesst sich der Zwischenordner sicher nicht einrichten (Ziel ist ein
+# Symlink oder liegt auf einer anderen Platte), steht der Rueckfall auf einen
+# Strom schon jetzt fest. Mit --no-verify oder --exclude-from lehnt
+# w2u_einstroemig ihn ab - also hier, vor Zerlegung und "mkdir -p", statt
+# danach mit einem leeren <ziel>/NAME als Rest.
+w2u_stage_precheck() {
+    local _Why=""
+    [ "$_Stage" -eq 1 ] || return 0
+    [ "$_VerifyOnly" -eq 0 ] && [ "$_DryRun" -eq 0 ] || return 0
+    [ "$_DoVerify" -eq 0 ] || [ -n "$_ExcludeFrom" ] || return 0
+    if [ -L "$_DstRoot" ]; then
+        _Why="$_DstRoot ist ein Symlink"
+    elif [ -e "$_DstRoot" ] && [ "$(w2u_dev_of "$_DstRoot")" != "$(w2u_dev_of "$_DstDir/.")" ]; then
+        _Why="$_DstRoot liegt auf einer anderen Platte als $_DstDir"
+    fi
+    [ -n "$_Why" ] || return 0
+    w2u_einstroemig "der Zwischenordner fuer die parallele Phase ginge nicht: $_Why" \
+        "Das Ziel auf dieselbe Platte legen wie das Zielverzeichnis, oder das Ziel auf dem ganzen modul-relativen Pfad enden lassen: 'pull.sh $_SrcRoot/$_SrcPrefix <ziel>/${_SrcPrefix%/*}'."
 }
 
 # Vor der parallelen Phase: <ziel>/NAME in den Zwischenordner umbenennen.
@@ -2749,6 +3044,47 @@ w2u_stage_out() {
     _WorkRoot=""
     w2u_log "Zwischenordner zurueck: $_StageLeaf -> $_DstRoot"
     w2u_stage_prune
+}
+
+# Setzt _PrefixHit auf das erste Ausschlussmuster (ohne inneren Schraegstrich,
+# keine Einschlussregel, kein Kommentar), das auf einen Teil von PRAEFIX passt
+# - als Shell-Glob, das deckt *, ? und [..] wie bei rsync ab. Sonst leer.
+w2u_exclude_prefix_hit() {
+    local _File="$1" _Prefix="$2" _Line _Pat _Comp _Rest
+    _PrefixHit=""
+    while IFS= read -r _Line || [ -n "$_Line" ]; do
+        _Line="${_Line%$'\r'}"
+        _Pat="$_Line"
+        while :; do
+            case "$_Pat" in
+                " "*|"$(printf '\t')"*) _Pat="${_Pat#?}" ;;
+                *) break ;;
+            esac
+        done
+        case "$_Pat" in
+            ''|'#'*|';'*|'+'*) continue ;;
+            '- '*) _Pat="${_Pat#- }" ;;
+            '-'*) _Pat="${_Pat#-}" ;;
+        esac
+        _Pat="${_Pat%/}"
+        case "$_Pat" in
+            ''|*/*) continue ;;
+        esac
+        _Rest="$_Prefix"
+        while [ -n "$_Rest" ]; do
+            _Comp="${_Rest%%/*}"
+            # shellcheck disable=SC2254
+            case "$_Comp" in
+                $_Pat)
+                    _PrefixHit="$_Pat"
+                    return 0
+                    ;;
+            esac
+            [ "$_Rest" = "${_Rest#*/}" ] && break
+            _Rest="${_Rest#*/}"
+        done
+    done < "$_File"
+    return 0
 }
 
 w2u_preflight() {
@@ -2847,9 +3183,27 @@ w2u_preflight() {
             # warnt er, statt abzulehnen.
             w2u_warn "In $_ExcludeFrom stehen VERANKERTE Muster (mit fuehrendem Schraegstrich); ein echter Lauf mit dieser Quelle wuerde deshalb abgelehnt."
         elif [ "$_Rc" -eq 0 ]; then
-            w2u_die "In $_ExcludeFrom stehen VERANKERTE Muster (mit fuehrendem Schraegstrich), und die Quelle hat den modul-relativen Praefix '$_SrcPrefix'. Ein '/xyz' meint in der parallelen Phase (Wurzel $_ParSrc) etwas anderes als in Sweep und Verify (Wurzel $_SrcUrl) - ausgeschlossen wuerde je nach Phase Verschiedenes. Zwei Auswege: die Muster OHNE fuehrenden Schraegstrich schreiben (dann gelten sie ueberall gleich), oder gegen die Modulwurzel laufen ('pull.sh $_SrcRoot <ziel>'), wo der Anker eindeutig ist. Umgeschrieben wird hier bewusst nichts: ein daneben getroffenes Muster schliesst zu viel aus, und das faellt erst auf, wenn die Quelle schon verschrottet ist."
+            w2u_die_setup "In $_ExcludeFrom stehen VERANKERTE Muster (mit fuehrendem Schraegstrich), und die Quelle hat den modul-relativen Praefix '$_SrcPrefix'. Ein '/xyz' meint in der parallelen Phase (Wurzel $_ParSrc) etwas anderes als in Sweep und Verify (Wurzel $_SrcUrl) - ausgeschlossen wuerde je nach Phase Verschiedenes. Zwei Auswege: die Muster OHNE fuehrenden Schraegstrich schreiben (dann gelten sie ueberall gleich), oder gegen die Modulwurzel laufen ('pull.sh $_SrcRoot <ziel>'), wo der Anker eindeutig ist. Umgeschrieben wird hier bewusst nichts: ein daneben getroffenes Muster schliesst zu viel aus, und das faellt erst auf, wenn die Quelle schon verschrottet ist."
         elif [ "$_Rc" -ne 1 ]; then
             w2u_die "Ausschlussdatei $_ExcludeFrom nicht auswertbar (awk rc $_Rc)"
+        fi
+    fi
+
+    # #10 M5: Ein UNverankertes Muster, das einem Teil des modul-relativen
+    # Praefixes gleicht ("Albis" bei .../Albis/AlbisWin/BRIEFE), trifft in der
+    # parallelen Phase (Pfade ab der Modulwurzel) die Elternordner und schliesst
+    # in jedem Worker ALLES aus - in Sweep und Verify (Wurzel = Quelle) dagegen
+    # nichts. Geprueft werden nur Muster ohne inneren Schraegstrich; die
+    # vergleicht rsync mit jedem einzelnen Pfadteil.
+    if [ -n "$_ExcludeFrom" ] && [ -n "$_SrcPrefix" ] \
+       && [ "$_ParMode" = "parallel" ] && [ "$_VerifyOnly" -eq 0 ]; then
+        w2u_exclude_prefix_hit "$_ExcludeFrom" "$_SrcPrefix"
+        if [ -n "$_PrefixHit" ]; then
+            if [ "$_DryRun" -eq 1 ]; then
+                w2u_warn "Ausschlussmuster '$_PrefixHit' in $_ExcludeFrom trifft einen Teil des Quellpfads '$_SrcPrefix'; ein echter Lauf wuerde deshalb abgelehnt."
+            else
+                w2u_die_setup "Ausschlussmuster '$_PrefixHit' in $_ExcludeFrom trifft einen Teil des Quellpfads '$_SrcPrefix'. In der parallelen Phase schloesse es in jedem Worker ALLES aus (alle Chunks scheitern, FAIL). Muster genauer fassen (z.B. mit einem Teil darunter: 'Albis/Sonderordner'), oder gegen die Modulwurzel laufen."
+            fi
         fi
     fi
 
@@ -2857,6 +3211,10 @@ w2u_preflight() {
         # Ohne Zielbaum gibt es nichts zu vergleichen. Der Lauf wuerde sonst
         # die volle Pruefzeit brauchen und am Ende "remote N / lokal 0" melden -
         # richtig, aber teuer erkauft.
+        if [ ! -d "$_DstRoot" ] && [ "$_Stage" -eq 1 ] && [ -e "$_StageLeaf" ]; then
+            # #10 M3: nach einem Absturz liegt der Bestand im Zwischenordner.
+            w2u_die "--verify-only: $_DstRoot fehlt, der Bestand liegt im Zwischenordner $_StageLeaf (abgebrochener Lauf). Erst ein normaler Lauf mit demselben Aufruf holt ihn zurueck und setzt fort."
+        fi
         [ -d "$_DstRoot" ] || w2u_die "--verify-only, aber am Ziel gibt es nichts zu pruefen: $_DstRoot existiert nicht"
     fi
     # ---- Logverzeichnis ---------------------------------------------------
@@ -2909,6 +3267,8 @@ w2u_preflight() {
         w2u_stage_lock
     fi
     w2u_stage_recover
+    w2u_stage_foreign
+    w2u_stage_precheck
 
     # Angelegt wird nur, wenn wirklich uebertragen wird: ein Trockenlauf, der
     # Verzeichnisse anlegt, ist kein Trockenlauf.
@@ -3052,7 +3412,10 @@ w2u_cleanup() {
         wait "$_HbPid" 2>/dev/null || true
         _HbPid=""
     fi
-    if [ -n "$_WorkRoot" ]; then
+    # "-e _StageLeaf" dazu (#10 M7): ein Signal zwischen dem "mv" zurueck und
+    # "_WorkRoot=''" in w2u_stage_out haette sonst einen Bestand im
+    # Zwischenordner gemeldet, der schon am Ziel liegt.
+    if [ -n "$_WorkRoot" ] && [ -e "$_StageLeaf" ]; then
         # Kein Zurueckbenennen hier: es koennen noch rsync-Kinder in den
         # Zwischenordner schreiben. Der naechste Lauf raeumt auf.
         printf '[%s] Der Bestand liegt im Zwischenordner %s - derselbe Aufruf holt ihn nach %s zurueck und setzt fort.\n' "$(date '+%H:%M:%S')" "$_StageLeaf" "$_DstRoot" >&2
@@ -3122,7 +3485,8 @@ main() {
         : > "$_StatusFile" 2>/dev/null || w2u_die "Statusdatei nicht schreibbar: $_StatusFile"
         _StatusReady=1
         w2u_status "phase=preflight" "pid=$$" "started=$(date +%s)" "src=$_SrcUrl" "dst=$_DstRoot" \
-            "result=" "message=" "report=" "chunks_total=0" "chunks_done=0" "kb_dst=" "parallel="
+            "result=" "message=" "report=" "chunks_total=0" "chunks_done=0" "kb_dst=" "parallel=" \
+            "eta=" "eta_at="
     fi
 
     # $_TmpDir kommt aus mktemp -d und liegt damit auf einem LOKALEN
