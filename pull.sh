@@ -48,7 +48,7 @@
 #                main                           der Ablauf, und nur er
 # ---------------------------------------------------------------------------
 
-W2U_VERSION="0.3.6"
+W2U_VERSION="0.3.7"
 
 # ---------- Konfiguration (Zero-Touch: alles hier, keine Rueckfragen) ----------
 _JobCnt=0              # 0 = Auto-Messung (Spec 5.4)
@@ -129,7 +129,7 @@ _StageLink=""         # relativer Linkinhalt <ziel>/NAME -> .w2u-stage-NAME/<pra
 _WorkRoot=""          # wo der Bestand GERADE liegt, wenn nicht unter _DstRoot
 # Zusatz-Argumente aus dem ersten Ernstfall (w2u_rsync_extra). Skalare statt
 # Array, weil die Worker sie per export ueber xargs erben.
-_XChmod=""            # --chmod=Du+rwx,Fu+rw an Worker und Sweep
+_XChmod=""            # --chmod=Du+rwx,Dg+rx,Fu+rw,Fg+r an Worker und Sweep
 _XProto=""            # --protocol=30 an JEDEN Aufruf gegen den Daemon (GNU >= 31)
 _RsyncExtra=( )       # beides zusammen, fuer Tests und Logzeile
 # Statusdatei (Issue #9): key=value, atomar ersetzt; die TUI liest sie.
@@ -490,11 +490,13 @@ w2u_find_rsync() {
 
 # Zwei Zusatz-Argumente, beide aus dem ersten Ernstfall (2026-11-27):
 #
-# --chmod=Du+rwx,Fu+rw: Cygwin bildet Windows-ACLs auf Modi wie d---r-x---
+# --chmod=Du+rwx,Dg+rx,Fu+rw,Fg+r: Cygwin bildet Windows-ACLs auf Modi wie d---r-x---
 #   ab. rsync ohne -p uebernimmt die Quellrechte fuer NEUE Eintraege - danach
 #   durfte der Eigentuemer im eigenen Ordner nichts mehr anlegen (mkdir ...
 #   Permission denied, Chunks mit rc 23), und find zaehlte nicht hinein
-#   ("lokal ?", FAIL). Nur u+: Gruppe und Rest bleiben, wie die Quelle sie hat.
+#   ("lokal ?", FAIL). Dazu g+rx/g+r: zeitweise kamen Ordner ganz ohne Rechte
+#   (-> drwx------), die Gruppe war ausgesperrt. Entzogen wird nichts, "andere"
+#   bleibt, wie die Quelle es hat.
 # --protocol=30: rsync 3.4.1 (Cygwin, Windows-Seite) schickte eine Datei mit
 #   negativen Nanosekunden; rsync 3.5.0 als Empfaenger bricht daran mit
 #   "wire value modtime_nsec out of range" (rc 2) ab - JEDER Lauf, der diese
@@ -504,7 +506,7 @@ w2u_find_rsync() {
 w2u_rsync_extra() {
     local _Ver _Proto=""
     _Ver="$("$_RsyncBin" --version 2>&1)" || _Ver=""
-    _XChmod="--chmod=Du+rwx,Fu+rw"
+    _XChmod="--chmod=Du+rwx,Dg+rx,Fu+rw,Fg+r"
     _XProto=""
     case "$_Ver" in
         *openrsync*) ;;
@@ -525,15 +527,19 @@ w2u_rsync_extra() {
     return 0
 }
 
-# Ordner im Ziel, denen der Eigentuemer Rechte fehlen (aus einem Lauf vor dem
-# --chmod-Fix), wieder betretbar machen. Ohne das scheitern rsync-mkdir und
-# die Zaehlung weiter an genau diesen Ordnern. Nur Ordner ohne volle
-# Eigentuemer-Rechte werden angefasst, Dateien nur ohne u+rw.
+# Rechte im Ziel geradeziehen. Ordner ohne Eigentuemer-Rechte (aus einem Lauf
+# vor dem --chmod-Fix) machen rsync-mkdir und die Zaehlung kaputt; Ordner ohne
+# Gruppenrechte (Cygwin lieferte zeitweise d--------- -> drwx------, im
+# Ernstfall 19 von 1267 Ordnern) sperren die Gruppe aus. Ergaenzt wird nur:
+# Ordner u+rwx,g+rx, Dateien u+rw,g+r. Nichts wird entzogen, "andere" bleibt.
+# Ordner per "\;": find fuehrt das chmod vor dem Abstieg aus und kommt danach
+# auch in einen vorher gesperrten Ordner hinein. Symlinks im Baum werden nicht
+# verfolgt (-H gilt nur fuer das Argument selbst).
 w2u_fix_perms() {
     local _Dir="$1"
     [ -d "$_Dir" ] || return 0
-    find -H "$_Dir" -type d ! -perm -u=rwx -exec chmod u+rwx {} + 2>/dev/null || true
-    find -H "$_Dir" -type f ! -perm -u=rw -exec chmod u+rw {} + 2>/dev/null || true
+    find -H "$_Dir" -type d ! -perm -u=rwx,g=rx -exec chmod u+rwx,g+rx {} \; 2>/dev/null || true
+    find -H "$_Dir" -type f ! -perm -u=rw,g=r -exec chmod u+rw,g+r {} + 2>/dev/null || true
     return 0
 }
 
@@ -3817,6 +3823,12 @@ main() {
         # Der Sweep ist Reparatur, kein Beweis - sein rc darf den Lauf nicht
         # abbrechen. Urteilen tun Verify und Bericht.
         w2u_warn "Sweep meldete rc $_Rc, siehe $_LogDir/sweep.log"
+    fi
+    # Rechte am Ende noch einmal geradeziehen (siehe w2u_fix_perms): rsync
+    # ohne -p aendert die Rechte vorhandener Eintraege nie, und was ein
+    # abgebrochener Worker halb angelegt hat, bekommt hier seine Gruppenrechte.
+    if [ "$_DryRun" -eq 0 ]; then
+        w2u_fix_perms "$_DstRoot"
     fi
 
     if [ "$_DoVerify" -eq 1 ]; then

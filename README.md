@@ -171,7 +171,10 @@ Verifikation, die es beim blanken rsync nicht gibt.
 
 Für Transfers über Tage oder Wochen: jeder Transfer läuft als eigener systemd-Dienst, ohne
 Anmeldung, über Neustarts hinweg, und setzt nach jedem Abbruch selbst fort. Die Dateien gehören
-ab dem ersten Byte dem gewünschten Benutzer. Voraussetzung: systemd, Python 3, GNU rsync ≥ 3.1.
+ab dem ersten Byte dem gewünschten Benutzer. Ordner bekommen mindestens `rwxr-x---`, Dateien `rw-r-----`:
+Windows liefert über Cygwin manchmal Ordner ganz ohne Rechte, die sonst als `drwx------`
+ankämen und die Gruppe aussperrten. Ergänzt wird nur, nie entzogen; vor und nach jedem Lauf
+werden auch vorhandene Einträge so geradegezogen. Voraussetzung: systemd, Python 3, GNU rsync ≥ 3.1.
 
 Einmal einrichten (danach braucht der Bediener nie wieder ein Passwort):
 

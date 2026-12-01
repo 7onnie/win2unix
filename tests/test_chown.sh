@@ -25,16 +25,16 @@ t_assert_rc 3 "$_Rc" "--chown ohne Gruppe (Format U:G verlangt): Exit 3"
 # Argumentliste in Bibliotheksform: Worker und Sweep bekommen dieselben
 # Zusaetze aus w2u_xfer_args.
 W2U_LIB_ONLY=1 . "$_Root/pull.sh"
-_XChmod="--chmod=Du+rwx,Fu+rw"
+_XChmod="--chmod=Du+rwx,Dg+rx,Fu+rw,Fg+r"
 _XProto="--protocol=30"
 _XChown="--chown=1002:1002"
 _Args=( -rlt )
 w2u_xfer_args
-t_assert_eq "-rlt --chmod=Du+rwx,Fu+rw --protocol=30 --chown=1002:1002" "${_Args[*]}" "Transfer-Argumente: chmod, protocol, chown"
+t_assert_eq "-rlt --chmod=Du+rwx,Dg+rx,Fu+rw,Fg+r --protocol=30 --chown=1002:1002" "${_Args[*]}" "Transfer-Argumente: chmod, protocol, chown"
 _XChown=""
 _Args=( -rlt )
 w2u_xfer_args
-t_assert_eq "-rlt --chmod=Du+rwx,Fu+rw --protocol=30" "${_Args[*]}" "ohne --chown kein --chown-Argument"
+t_assert_eq "-rlt --chmod=Du+rwx,Dg+rx,Fu+rw,Fg+r --protocol=30" "${_Args[*]}" "ohne --chown kein --chown-Argument"
 
 # Aufloesung U:G -> numerisch (wegen --numeric-ids)
 w2u_resolve_owner "$_Me"

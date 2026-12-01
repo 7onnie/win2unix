@@ -64,10 +64,10 @@ W2U_LIB_ONLY=1 . "$_Root/pull.sh"
 _RsyncBin="$D_Bin"
 w2u_rsync_extra
 case " ${_RsyncExtra[*]} " in
-    *" --chmod=Du+rwx,Fu+rw "*) _Has=ja ;;
+    *" --chmod=Du+rwx,Dg+rx,Fu+rw,Fg+r "*) _Has=ja ;;
     *) _Has=nein ;;
 esac
-t_assert_eq "ja" "$_Has" "Transfer-Argumente enthalten --chmod=Du+rwx,Fu+rw"
+t_assert_eq "ja" "$_Has" "Transfer-Argumente enthalten --chmod=Du+rwx,Dg+rx,Fu+rw,Fg+r"
 _Proto="$("$D_Bin" --version 2>&1 | sed -n 's/.*protocol version \([0-9]*\).*/\1/p' | head -1)"
 case " ${_RsyncExtra[*]} " in
     *" --protocol=30 "*) _Has=ja ;;
