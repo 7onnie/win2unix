@@ -61,6 +61,7 @@ chmod 500 "$_T/c/echt/gesperrt"
 ln -s echt "$_T/c/Archiv"
 _Out="$(bash "$_Root/pull.sh" --verify-only --log-dir "$_T/log-c" "$_Src" "$_T/c" 2>&1)"; _Rc=$?
 t_assert_rc 1 "$_Rc" "#16 --verify-only mit fremdem Symlink: rc 1 (fail-closed)"
+t_assert_contains "$_Out" "nicht der Link dieses Werkzeugs" "#16 Meldung benennt den fremden Link als Grund"
 t_assert_eq "500" "$(_Modus "$_T/c/echt/gesperrt")" "#16 Rechte durch fremden Link unveraendert"
 
 # --- #16 d) w2u_fix_perms selbst folgt keinem Link ---------------------------

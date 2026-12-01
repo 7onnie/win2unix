@@ -211,7 +211,10 @@ w2u stop briefe ; w2u start briefe    # Stop bleibt auch nach Reboot gestoppt
   laufen zuerst. So läuft am Ende nicht mehr stundenlang ein einzelner rsync (#17). Ohne Vorlauf
   wird wie bisher nach Zahl der Einträge zerlegt.
 - **Während der Übertragung** zeigt `<ziel>/NAME` per Symlink auf den Zwischenordner. Die
-  Dateien sind dort schon nutzbar.
+  Dateien sind dort schon nutzbar. **Nur lesen:** Was jemand durch den Link ins Ziel schreibt,
+  hat kein Gegenstück in der Quelle und lässt den Bericht dauerhaft auf FAIL fallen (#15, die
+  Beweisregel ist bewusst unverändert). `--verify-only` bricht in dieser Zeit mit „Auftrag läuft
+  noch“ ab und ändert nichts, auch keine Rechte (#16).
 - **Restzeit (Spalte REST):** grob geschätzt aus den fertigen Chunks. Gerechnet wird über
   die letzte Stunde und die letzten 10 Minuten, angezeigt wird die längere Zeit. So zieht der
   schnelle Durchlauf schon kopierter Chunks nach einem Neustart die Zahl nicht ins Optimistische.
