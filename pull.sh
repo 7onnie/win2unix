@@ -3213,9 +3213,6 @@ w2u_stage_in() {
     # w2u_stage_out). Scheitert er, ist das nur ein Komfortverlust.
     if ln -s "$_StageLink" "$_DstRoot" 2>/dev/null; then
         w2u_log "waehrend der Phase: $_DstRoot -> $_StageLink (Symlink)"
-        # #15: Dateien, die jemand durch den Link anlegt, haben kein Gegenstueck
-        # in der Quelle - der Dateizahl-Vergleich meldet dann dauerhaft FAIL.
-        w2u_warn "Waehrend der parallelen Phase nichts im Ziel aendern (Link nur zum Lesen nutzen): zusaetzliche Dateien lassen den Bericht auf FAIL fallen."
     else
         w2u_warn "Symlink $_DstRoot -> $_StageLink nicht anlegbar - die Dateien liegen bis zum Ende der Phase nur im Zwischenordner"
     fi

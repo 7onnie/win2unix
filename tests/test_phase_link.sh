@@ -5,10 +5,7 @@
 #      Link und/oder Sperre eines lebenden Laufs) bricht er mit rc 1 ab und
 #      aendert nichts - auch keine Rechte durch den Link. Ist <ziel>/NAME ein
 #      FREMDER Link, ist der Zustand nicht sicher bestimmbar: ebenfalls Abbruch.
-# #15: wer durch den Link schreibt, erzeugt Dateien ohne Gegenstueck in der
-#      Quelle (dauerhaft FAIL). Die Beweisregel bleibt unveraendert (Design-
-#      Review offen); das Verhalten ist dokumentiert: der Lauf sagt beim Anlegen
-#      des Links, dass im Ziel waehrend der Phase nichts zu aendern ist.
+# Der Schreibpfad durch den Link (#15) ist NICHT Teil dieser Datei.
 #
 # Kein Daemon noetig: der Abbruch kommt im Preflight, vor jedem rsync-Aufruf.
 # Alles unter mktemp -d.
@@ -76,13 +73,5 @@ t_assert_eq "500" "$(_Modus "$_T/d/.w2u-stage-Archiv/Konv/Archiv/gesperrt")" "#1
 mkdir -p "$_T/d2/gesperrt"; chmod 500 "$_T/d2/gesperrt"
 w2u_fix_perms "$_T/d2"
 t_assert_eq "700" "$(_Modus "$_T/d2/gesperrt")" "w2u_fix_perms repariert weiterhin in einem echten Verzeichnis"
-
-# --- #15 dokumentiertes Verhalten beim Anlegen des Links ---------------------
-_DstDir="$_T/e"; _DstRoot="$_T/e/Archiv"; _StageDir="$_T/e/.w2u-stage-Archiv"
-_StageLeaf="$_StageDir/Konv/Archiv"; _StageLink=".w2u-stage-Archiv/Konv/Archiv"
-mkdir -p "$_DstRoot"; echo y > "$_DstRoot/f"
-_Out="$(w2u_stage_in 2>&1)"
-t_assert_contains "$_Out" "nichts im Ziel aendern" "#15 Link-Meldung sagt: waehrend der Phase nichts im Ziel aendern"
-t_assert_eq "1" "$([ -L "$_DstRoot" ] && echo 1 || echo 0)" "#15 Link wird weiterhin angelegt"
 
 t_summary
