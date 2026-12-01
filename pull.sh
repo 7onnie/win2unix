@@ -48,7 +48,7 @@
 #                main                           der Ablauf, und nur er
 # ---------------------------------------------------------------------------
 
-W2U_VERSION="0.3.5"
+W2U_VERSION="0.3.6"
 
 # ---------- Konfiguration (Zero-Touch: alles hier, keine Rueckfragen) ----------
 _JobCnt=0              # 0 = Auto-Messung (Spec 5.4)
@@ -1910,6 +1910,29 @@ w2u_name_diff() {
 # risse ein Einzelkommando mit rc 1 (etwa ein "[ ... ] && ..." als Anweisung)
 # den Bericht ab, bevor sein Ergebnis auf dem Bildschirm steht - und ein Lauf
 # ohne gedrucktes Ergebnis ist genau der, den niemand bemerkt.
+# Dauer fuer den Bericht: "16 Std. 14 Min." statt "58479 s". Ab einer Stunde
+# ohne Sekunden, ab einem Tag mit Tagen.
+w2u_fmt_dur() {
+    local _Secs="$1"
+    local _Days=$((_Secs / 86400))
+    local _Hrs=$(((_Secs % 86400) / 3600))
+    local _Mins=$(((_Secs % 3600) / 60))
+    local _Rest=$((_Secs % 60))
+    if [ "$_Days" -gt 0 ]; then
+        if [ "$_Days" -eq 1 ]; then
+            printf '1 Tag %d Std. %d Min.\n' "$_Hrs" "$_Mins"
+        else
+            printf '%d Tage %d Std. %d Min.\n' "$_Days" "$_Hrs" "$_Mins"
+        fi
+    elif [ "$_Hrs" -gt 0 ]; then
+        printf '%d Std. %d Min.\n' "$_Hrs" "$_Mins"
+    elif [ "$_Mins" -gt 0 ]; then
+        printf '%d Min. %d Sek.\n' "$_Mins" "$_Rest"
+    else
+        printf '%d Sek.\n' "$_Rest"
+    fi
+}
+
 w2u_report() {
     local _Fail=0
     local _Lines=0 _Bad=0 _Retried=0 _Malformed=0 _Stats=""
@@ -2091,7 +2114,7 @@ w2u_report() {
     printf ' Quelle          : %s\n' "$_SrcUrl"
     printf ' Ziel            : %s\n' "$_DstRoot"
     if [ "$_Dur" -ge 0 ]; then
-        printf ' Dauer           : %d s\n' "$_Dur"
+        printf ' Dauer           : %s\n' "$(w2u_fmt_dur "$_Dur")"
     else
         printf ' Dauer           : unbekannt (Startzeit nicht gesetzt)\n'
     fi
