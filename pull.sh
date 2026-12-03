@@ -48,7 +48,7 @@
 #                main                           der Ablauf, und nur er
 # ---------------------------------------------------------------------------
 
-W2U_VERSION="0.3.7"
+W2U_VERSION="0.3.8"
 
 # ---------- Konfiguration (Zero-Touch: alles hier, keine Rueckfragen) ----------
 _JobCnt=0              # 0 = Auto-Messung (Spec 5.4)
@@ -538,6 +538,12 @@ w2u_rsync_extra() {
 w2u_fix_perms() {
     local _Dir="$1"
     [ -d "$_Dir" ] || return 0
+    # #16: nie durch einen Symlink schreiben. Der eigene Phasen-Link zeigt in
+    # den Bestand, in den gerade die Worker schreiben; und der Pruefmodus ist
+    # ein Lesepfad - er aendert durch keinen Link Rechte.
+    if [ -L "$_Dir" ] && { [ "${_VerifyOnly:-0}" = "1" ] || w2u_is_own_link; }; then
+        return 0
+    fi
     find -H "$_Dir" -type d ! -perm -u=rwx,g=rx -exec chmod u+rwx,g+rx {} \; 2>/dev/null || true
     find -H "$_Dir" -type f ! -perm -u=rw,g=r -exec chmod u+rw,g+r {} + 2>/dev/null || true
     return 0
@@ -3078,6 +3084,34 @@ w2u_stage_lock() {
     _StageLockOwned=1
 }
 
+# #16: --verify-only ist ein Lesepfad und nimmt die Sperre bewusst nicht. Laeuft
+# gerade ein Auftrag (Sperre eines lebenden pull.sh) oder zeigt <ziel>/NAME auf
+# den Zwischenordner, wuerde er einen halben Bestand zaehlen und (frueher)
+# dessen Rechte aendern. Fail-closed: ist der Zustand nicht sicher bestimmbar
+# (fremder Link, Sperre ohne lesbare PID), bricht er ab. Rein lesend, laeuft
+# vor jedem Netzzugriff und vor w2u_fix_perms.
+w2u_verify_phase_guard() {
+    local _Pid=""
+    [ "$_VerifyOnly" -eq 1 ] || return 0
+    [ "$_Stage" -eq 1 ] || return 0
+    if [ -d "$_StageLock" ]; then
+        _Pid="$(cat "$_StageLock/pid" 2>/dev/null)" || _Pid=""
+        case "$_Pid" in
+            ''|*[!0-9]*)
+                w2u_die "--verify-only: Sperre $_StageLock ohne lesbare PID - ob ein Auftrag laeuft, ist nicht sicher bestimmbar. Es wird nichts geprueft und nichts geaendert. Ist sicher kein pull.sh mehr aktiv: 'rm -r $_StageLock' und neu pruefen." ;;
+        esac
+        if kill -0 "$_Pid" 2>/dev/null && ps -ww -o args= -p "$_Pid" 2>/dev/null | grep -q 'pull'; then
+            w2u_die "--verify-only: Auftrag laeuft noch (PID $_Pid, Sperre $_StageLock) - erst nach dessen Ende pruefen. Es wurde nichts geaendert."
+        fi
+    fi
+    if [ -L "$_DstRoot" ]; then
+        if w2u_is_own_link; then
+            w2u_die "--verify-only: Auftrag laeuft noch - $_DstRoot zeigt auf den Zwischenordner $_StageLink. Erst nach dessen Ende pruefen (ist der Lauf abgestuerzt: denselben Aufruf ohne --verify-only wiederholen). Es wurde nichts geaendert."
+        fi
+        w2u_die "--verify-only: $_DstRoot ist ein Symlink nach '$(readlink "$_DstRoot" 2>/dev/null)', nicht der Link dieses Werkzeugs - der Zustand ist nicht sicher bestimmbar. Es wird nichts geprueft und nichts geaendert."
+    fi
+}
+
 # Entfernt die leere Kette vom Elternordner des Blatts bis einschliesslich
 # _StageDir. rmdir loescht nur Leeres - was Inhalt hat, bleibt mit Warnung.
 w2u_stage_prune() {
@@ -3208,6 +3242,9 @@ w2u_stage_in() {
     # w2u_stage_out). Scheitert er, ist das nur ein Komfortverlust.
     if ln -s "$_StageLink" "$_DstRoot" 2>/dev/null; then
         w2u_log "waehrend der Phase: $_DstRoot -> $_StageLink (Symlink)"
+        # #15: Dateien, die jemand durch den Link anlegt, haben kein Gegenstueck
+        # in der Quelle - der Dateizahl-Vergleich meldet dann dauerhaft FAIL.
+        w2u_warn "Waehrend der parallelen Phase nichts im Ziel aendern (Link nur zum Lesen nutzen): zusaetzliche Dateien lassen den Bericht auf FAIL fallen."
     else
         w2u_warn "Symlink $_DstRoot -> $_StageLink nicht anlegbar - die Dateien liegen bis zum Ende der Phase nur im Zwischenordner"
     fi
@@ -3339,6 +3376,7 @@ w2u_preflight() {
         w2u_mkdir_chain "$_DstDir"
     fi
     [ -d "$_DstDir" ] || w2u_die "Zielverzeichnis existiert nicht: $_DstDir"
+    w2u_verify_phase_guard
     # Schreibrecht nur verlangen, wo auch geschrieben wird: ein --verify-only
     # gegen ein schreibgeschuetzt gemountetes Archiv ist ein voellig
     # legitimer Anwendungsfall und darf nicht an dieser Pruefung sterben.
