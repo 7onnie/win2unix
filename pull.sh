@@ -48,7 +48,7 @@
 #                main                           der Ablauf, und nur er
 # ---------------------------------------------------------------------------
 
-W2U_VERSION="0.3.9"
+W2U_VERSION="0.4.0"
 
 # ---------- Konfiguration (Zero-Touch: alles hier, keine Rueckfragen) ----------
 _JobCnt=0              # 0 = Auto-Messung (Spec 5.4)
@@ -2803,11 +2803,26 @@ w2u_parse_args() {
             w2u_die "--chown $_Chown braucht root: nur root darf Dateien einem anderen Benutzer geben. Als Dienst (w2u) laeuft pull.sh als root; von Hand: sudo bash pull.sh --chown ..."
         fi
         w2u_find_rsync
-        if ! "$_RsyncBin" --help 2>&1 | grep -q -- '--chown'; then
+        if ! w2u_rsync_has_chown "$_RsyncBin"; then
             w2u_die "--chown: $_RsyncBin kennt die Option --chown nicht (openrsync?). GNU rsync ab 3.1 benutzen (--rsync PFAD)."
         fi
         _XChown="--chown=$_ChownIds"
     fi
+}
+
+# Kennt dieses rsync --chown? Die Hilfe wird ERST vollstaendig eingelesen und
+# dann durchsucht - NICHT "rsync --help | grep -q": grep -q endet beim ersten
+# Treffer, rsync stirbt beim Weiterschreiben an SIGPIPE, und unter pipefail
+# meldet die Pipeline 141. Das galt als "kennt --chown nicht", Exit 3, der
+# Dienst schaltete sich ab (10.2.16.104, 04.12.). Gemessen mit rsync 3.5.2 auf
+# macOS: 198 von 200 Aufrufen falsch.
+w2u_rsync_has_chown() {
+    local _Help
+    _Help="$("$1" --help 2>&1)" || true
+    case "$_Help" in
+        *--chown*) return 0 ;;
+    esac
+    return 1
 }
 
 # Loest U:G in uid:gid auf und setzt _ChownIds. pull.sh uebertraegt mit
