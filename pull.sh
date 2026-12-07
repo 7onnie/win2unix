@@ -504,6 +504,7 @@ w2u_open_bytes() {
 #   ok    Restzeit in s und Rate in KB/s
 #   warm  noch keine 10 min Messung (nach Start oder nach einem Stillstand)
 #   flat  ueber das Kurzfenster kein Byte-Zuwachs
+#   skip  Zuwachs nur ein Rinnsal gegen die Bytes fertiger Chunks (Neustart)
 #   none  kein du-Sample im 60-min-Fenster
 # Samples: "zeit kb basis" je Zeile (basis app|bloecke, vom du-Takt).
 # Faellt KB oder die Zeit gegenueber dem Vorgaenger (Stage-out benennt um,
@@ -520,7 +521,9 @@ w2u_open_bytes() {
 # HISTORIE (optional): "zeit:offen_kb ..." je Herzschlag-Takt. Waechst das Ziel
 # im Kurzfenster um weniger als 1/_EtaSkipDiv der Bytes, deren Chunks in
 # derselben Spanne fertig wurden, ist das Ueberspringen nach einem Neustart
-# -> flat (das Bytewachstum ist dann kein Mass fuer den Rest).
+# -> skip (das Bytewachstum ist dann kein Mass fuer den Rest). Eigener Zustand,
+# nicht flat: Bytes kommen an, "stockt" waere falsch - auch wenn im
+# nachhinkenden du-Fenster noch Chunks schliessen, die laengst durch sind.
 w2u_byte_eta() {
     local _Samples="$1" _Now="$2" _OpenKb="$3" _Hist="${4:-}"
     if [ ! -s "$_Samples" ]; then
@@ -576,7 +579,7 @@ w2u_byte_eta() {
             if (K[n] - K[j] < _Flat) { print "flat - - " bas; exit }
             if (hn > 0) {
                 fin = open_at(T[j]) - open_at(T[n])
-                if (fin > 0 && (K[n] - K[j]) * _SkipDiv < fin) { print "flat - - " bas; exit }
+                if (fin > 0 && (K[n] - K[j]) * _SkipDiv < fin) { print "skip - - " bas; exit }
             }
             rk = (K[n] - K[j]) / (T[n] - T[j])
             # Langfenster ab dem letzten Stillstand (absolut oder relativ).
@@ -715,6 +718,10 @@ w2u_eta_pick() {
                 _Eta=""
                 _EtaBasis="$_B"
             fi
+            ;;
+        skip)
+            _Eta="$_ChunkEta"
+            _EtaBasis="prueft"
             ;;
         flat)
             if w2u_chunks_moved "$_Now" "$_Done"; then

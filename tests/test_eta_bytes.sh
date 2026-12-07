@@ -207,6 +207,26 @@ for _T in 0 300 600 900 1200; do
     _K=$((_K + 2000))
 done
 t_assert_eq "1800|prueft" "$_Eta|$_EtaBasis" "R1b: Rinnsal, Chunks fertig -> prueft mit Chunk-Restzeit"
+# R1d: danach sitzen die Worker auf grossen Chunks, keiner wird fertig, du
+# hinkt nach (juengstes Sample bleibt 1200) - nie "stockt", Bytes kommen ja an.
+for _T in 1500 1800 2100; do
+    w2u_eta_pick parallel "$_T" "$_D" "$_Tb100" "$_TmpRoot/r1.res" "$_S" 100 > /dev/null 2>&1
+    t_assert_eq "nein" "$([ "$_Eta" = "stockt" ] && echo ja || echo nein)" "R1d: Ueberspringen im du-Fenster, kein Chunk seit 10 min ($_T) -> kein stockt"
+done
+# R1e: echte Bytes ueber 10 min -> wieder Restzeit nach Bytes.
+_K=5008000
+for _T in 2400 2700 3000; do
+    _K=$((_K + 3072000))
+    _Pts="$_Pts $_T:$_K"
+    samples "$_S" $_Pts
+    w2u_eta_pick parallel "$_T" "$_D" "$_Tb100" "$_TmpRoot/r1.res" "$_S" 100 > /dev/null 2>&1
+done
+t_assert_eq "bytes" "$_EtaBasis" "R1e: nach dem Ueberspringen wachsen Bytes -> basis bytes"
+_Num=ja
+case "$_Eta" in
+    ''|*[!0-9]*) _Num=nein ;;
+esac
+t_assert_eq "ja" "$_Num" "R1e: mit Zahl ($_Eta)"
 # R1c: gesunder Lauf - 28 Messchunks zu 1 GiB rauschen schnell durch, die
 # Bytes am Ziel wachsen mit. Bleibt "bytes", obwohl die Chunk-Restzeit viel
 # kuerzer waere.
