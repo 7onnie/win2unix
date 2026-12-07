@@ -396,8 +396,7 @@ ETA_PHASES = ("parallel", "neu-zuerst")
 
 
 def fmt_eta(secs) -> str:
-    """Restzeit grob, mit "~": Chunks sind ungleich gross."""
-    """TT:HH:MM (Tage:Stunden:Minuten), grob: Chunks sind ungleich gross."""
+    """Restzeit als TT:HH:MM (Tage:Stunden:Minuten), oder "stockt"."""
     if secs == "stockt":
         return "stockt"
     try:
@@ -412,6 +411,29 @@ def fmt_eta(secs) -> str:
     h, rest = divmod(rest, 3600)
     m = max(rest // 60, 1) if (d, h) == (0, 0) else rest // 60
     return f"{d:02d}:{h:02d}:{m:02d}"
+
+
+def _fmt_rest(eta, basis) -> str:
+    """REST-Zelle je Basis (Issue #18): Bytes ohne Zeichen, Chunk-Rueckfall
+    grob mit "~", Neustart (vorhandene Chunks werden geprueft) als "prüft".
+    Ohne eta_basis (alter pull.sh) wie bisher."""
+    if basis == "prueft":
+        return "prüft"
+    s = fmt_eta(eta)
+    if basis == "chunks" and s and s != "stockt":
+        return "~" + s
+    return s
+
+
+def _byte_pct(total, open_) -> str:
+    """Fortschritt in Prozent aus bytes_total und bytes_open, oder leer."""
+    try:
+        t, o = int(total), int(open_)
+    except (TypeError, ValueError):
+        return ""
+    if t <= 0 or o < 0 or o > t:
+        return ""
+    return f"{(t - o) * 100 // t}%"
 
 
 def _short_num(v) -> str:
@@ -460,11 +482,16 @@ def job_state(name) -> dict:
         nt = st.get("new_total", "")
         progress = (f"neu {st.get('new_done', '0')}/{st.get('new_chunks', '?')} ({_short_num(nt)})"
                     if nt else "liste Quelle …")
+    # Issue #18: Prozent aus den Bytes (Chunks sind ungleich gross; 0/95 sagte
+    # bei 18-GB-Chunks lange nichts).
+    pct = _byte_pct(st.get("bytes_total", ""), st.get("bytes_open", ""))
+    if progress and pct and st.get("phase") in ETA_PHASES and progress != "liste Quelle …":
+        progress = f"{progress} {pct}"
     eta = ""
     if label == "läuft" and st.get("phase") in ETA_PHASES:
         try:
             if now - int(st.get("eta_at", "")) <= STALE_SECS:
-                eta = fmt_eta(st.get("eta", ""))
+                eta = _fmt_rest(st.get("eta", ""), st.get("eta_basis", ""))
                 # Im Vorlauf gilt die Restzeit nur fuer die neuen Dateien.
                 if eta and st.get("phase") == "neu-zuerst":
                     eta = "neu " + eta
