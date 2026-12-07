@@ -48,7 +48,7 @@
 #                main                           der Ablauf, und nur er
 # ---------------------------------------------------------------------------
 
-W2U_VERSION="0.4.2"
+W2U_VERSION="0.4.3"
 
 # ---------- Konfiguration (Zero-Touch: alles hier, keine Rueckfragen) ----------
 _JobCnt=0              # 0 = Auto-Messung (Spec 5.4)
@@ -2392,7 +2392,7 @@ w2u_verify_klemm() {
 # Spalte "ordner"; $_VerifyExcD zaehlt sie getrennt von $_VerifyExcN (Dateien).
 w2u_verify_klemm_in() {
     local _Find="$1" _Work="$2" _GrepRc=0 _N _NF=0 _ND=0 _Line _P _Rel _Abs _M _G _Hit _Rc=0
-    local _Args _Typ _Re
+    local _Args _Typ
     grep -vEq '^([.>]f\.\.t[.]* |\.d\.\.t[.]* .+/$)' "$_Find" || _GrepRc=$?
     # 1 = KEINE Zeile ausser reinen Zeitzeilen. 0 = es gibt andere, >1 = Fehler.
     [ "$_GrepRc" -eq 1 ] || return 1
@@ -2527,6 +2527,11 @@ w2u_verify_klemm_dirs() {
     TZ=UTC LC_ALL=C "$_RsyncBin" "${_Args[@]}" "$_SrcUrl/" "$_Work/nichts/" > "$_Work/lo" 2> "$_Work/lo.err" || _Rc=$?
     if [ "$_Rc" -ne 0 ]; then
         printf 'VERIFY: Quelldatum der Ordner mit Klemmdatum nicht lesbar (rc %s) - keine Ausnahme\n' "$_Rc"
+        # Die ersten Zeilen der rsync-Fehlerausgabe gehoeren in den Befund:
+        # $_Work raeumt der Aufrufer gleich weg, und ohne die Ursache
+        # ("link_stat failed", "vanished") ist rc 23 auf dem Ziel nur per
+        # Nachlauf zu deuten.
+        head -5 "$_Work/lo.err" 2>/dev/null | sed 's/^/VERIFY:   rsync: /'
         return 1
     fi
     if [ ! -s "$_Work/lo" ]; then
@@ -2552,7 +2557,10 @@ w2u_verify_klemm_dirs() {
         printf 'VERIFY: Quelldatum der Ordner mit Klemmdatum: Listing nicht lesbar - keine Ausnahme\n'
         return 1
     }
-    [ -s "$_Work/src" ] || return 1
+    if [ ! -s "$_Work/src" ]; then
+        printf 'VERIFY: Quelldatum der Ordner mit Klemmdatum: kein verwertbarer Eintrag im Listing - keine Ausnahme\n'
+        return 1
+    fi
     # Grenze -> geforderter Jahresbereich der Quelle (siehe Kopf).
     LC_ALL=C awk -F '\t' '
         NR == FNR { _C[$1]++; _Y[$1] = $2; _T[$1] = $3; next }
@@ -3284,7 +3292,10 @@ w2u_report() {
             _Fail=1
             ;;
         sauber)
-            if [ "${_VerifyExcD:-0}" -gt 0 ]; then
+            if [ "${_VerifyExcD:-0}" -gt 0 ] && [ "${_VerifyExcN:-0}" -eq 0 ]; then
+                # Nur Ordner: keine Pruefsummen-Aussage fuer Dateien, die es nicht gibt.
+                printf ' Verify          : OK, 0 Datei(en) und %s Ordner mit Datum ausserhalb des Ziel-Dateisystems (Ordner per Quelldatum geprueft), siehe verify-ausnahmen.log\n' "$_VerifyExcD"
+            elif [ "${_VerifyExcD:-0}" -gt 0 ]; then
                 printf ' Verify          : OK, %s Datei(en) und %s Ordner mit Datum ausserhalb des Ziel-Dateisystems (Dateien per Pruefsumme gleich, Ordner per Quelldatum geprueft), siehe verify-ausnahmen.log\n' "${_VerifyExcN:-0}" "$_VerifyExcD"
             elif [ "${_VerifyExcN:-0}" -gt 0 ]; then
                 printf ' Verify          : OK, %s Datei(en) mit Datum ausserhalb des Ziel-Dateisystems (Inhalt per Pruefsumme gleich), siehe verify-ausnahmen.log\n' "$_VerifyExcN"
@@ -4551,7 +4562,9 @@ w2u_verify_step() {
         head -50 "$_LogDir/verify.log" >&2
     else
         _VerifyState="sauber"
-        if [ "${_VerifyExcD:-0}" -gt 0 ]; then
+        if [ "${_VerifyExcD:-0}" -gt 0 ] && [ "${_VerifyExcN:-0}" -eq 0 ]; then
+            w2u_log "Verify: $_VerifyExcD Ordner mit Klemmdatum, per Quelldatum geprueft ($_LogDir/verify-ausnahmen.log)"
+        elif [ "${_VerifyExcD:-0}" -gt 0 ]; then
             w2u_log "Verify: ${_VerifyExcN:-0} Datei(en) und $_VerifyExcD Ordner mit Klemmdatum, Dateien per Pruefsumme gleich, Ordner per Quelldatum ($_LogDir/verify-ausnahmen.log)"
         elif [ "${_VerifyExcN:-0}" -gt 0 ]; then
             w2u_log "Verify: $_VerifyExcN Datei(en) mit Klemmdatum, Inhalt per Pruefsumme gleich ($_LogDir/verify-ausnahmen.log)"
