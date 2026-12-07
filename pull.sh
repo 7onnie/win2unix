@@ -108,6 +108,11 @@ _DoChecksum=0
 #   -2147483648  Untergrenze ext4/ext3/XFS (1901-12-13 20:45:52 UTC), gemessen .104
 #   15032385535  Obergrenze ext4 mit 256-Byte-Inodes (2446-05-10 22:38:55 UTC), gemessen .104
 #    2147483647  Obergrenze ext4 mit 128-Byte-Inodes und XFS ohne bigtime (2038)
+# Belegt im Kernel (torvalds/linux, 2026-12): fs/ext4/ext4.h
+# EXT4_EXTRA_TIMESTAMP_MAX = (1<<34)-1+S32_MIN = 15032385535,
+# EXT4_NON_EXTRA_TIMESTAMP_MAX = S32_MAX, EXT4_TIMESTAMP_MIN = S32_MIN (gesetzt
+# als s_time_max/s_time_min in fs/ext4/super.c); fs/xfs/libxfs/xfs_format.h
+# XFS_LEGACY_TIME_MIN/MAX = S32_MIN/S32_MAX (fs/xfs/xfs_super.c ohne bigtime).
 # Bewusst NICHT: 0 (klemmt kein ext4/xfs/btrfs) und die bigtime-Obergrenze von
 # XFS (Angaben widerspruechlich). Ein fehlender Wert kostet ein falsches FAIL,
 # ein falscher nichts ohne die Pruefsumme - aber nur geprueftes steht hier.
@@ -2404,7 +2409,17 @@ w2u_verify_klemm_in() {
         # --files-from ein Kommentar. NUL-getrennt, weil ein entschluesselter
         # Name einen Zeilenumbruch enthalten kann.
         printf './%s\0' "$_Unesc" >> "$_Work/list" || return 1
-        printf '%s\t%s\n' "$_P" "$_M" >> "$_Work/exc" || return 1
+        # Klartext fuer den Menschen (wie ls ihn zeigt); nur ein Name mit
+        # Steuerzeichen (Tab, Zeilenumbruch) bleibt escaped, sonst zerfiele
+        # eine Ausnahme auf zwei Zeilen.
+        case "$_Unesc" in
+            *[[:cntrl:]]*)
+                printf '%s\t%s\n' "$_P" "$_M" >> "$_Work/exc" || return 1
+                ;;
+            *)
+                printf '%s\t%s\n' "$_Unesc" "$_M" >> "$_Work/exc" || return 1
+                ;;
+        esac
     done < "$_Find"
 
     _Args=( -lt -W -n -i -c "--timeout=$_RsyncTimeout" )
@@ -2415,13 +2430,23 @@ w2u_verify_klemm_in() {
         printf 'VERIFY: Pruefsummenlauf ueber %s Datei(en) mit Klemmdatum endete mit rc %s - keine Ausnahme\n' "$_N" "$_Rc"
         return 1
     fi
+    # --files-from listet die Wurzel "./" mit - ihre mtime weicht systematisch
+    # ab (Mountpunkt, siehe w2u_verify) und wird dort wie hier ausgefiltert.
+    # NUR die Wurzel: jede andere Verzeichniszeile haette schon der Hauptlauf
+    # gemeldet, hier waere sie unerklaerlich -> keine Ausnahme.
     _GrepRc=0
-    grep -vEq '^\.f\.\.t[.]* ' "$_Work/out" || _GrepRc=$?
+    grep -Ev '^\.d\.\.t[.]* \./$' "$_Work/out" > "$_Work/outf" || _GrepRc=$?
+    if [ "$_GrepRc" -gt 1 ]; then
+        printf 'VERIFY: Ausgabe des Pruefsummenlaufs nicht lesbar (grep rc %s) - keine Ausnahme\n' "$_GrepRc"
+        return 1
+    fi
+    _GrepRc=0
+    grep -vEq '^\.f\.\.t[.]* ' "$_Work/outf" || _GrepRc=$?
     if [ "$_GrepRc" -ne 1 ]; then
         printf 'VERIFY: Pruefsummenlauf meldet mehr als reine Zeitabweichungen - keine Ausnahme\n'
         return 1
     fi
-    sed 's/^[^ ]* //' "$_Work/out" | LC_ALL=C sort > "$_Work/got" || return 1
+    sed 's/^[^ ]* //' "$_Work/outf" | LC_ALL=C sort > "$_Work/got" || return 1
     LC_ALL=C sort "$_Work/cand" > "$_Work/want" || return 1
     if ! cmp -s "$_Work/got" "$_Work/want"; then
         printf 'VERIFY: Pruefsummenlauf hat nicht jede Datei mit Klemmdatum genau einmal bestaetigt - keine Ausnahme\n'

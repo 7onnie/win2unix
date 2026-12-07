@@ -173,6 +173,15 @@ _Out="$(w2u_report 2>&1)"; _Rc=$?
 t_assert_rc 1 "$_Rc" "(b) Bericht FAIL"
 t_assert_eq "nein" "$([ -e "$_LogDir/verify-ausnahmen.log" ] && echo ja || echo nein)" "(b) bei FAIL keine Ausnahmenliste"
 
+# (a2) Die mtime der Zielwurzel weicht ab (Mountpunkt, systematisch). Der
+#      Hauptlauf filtert "./" - der Pruefsummenlauf listet sie per --files-from
+#      ebenfalls als ".d..t ./" und darf daran nicht scheitern.
+fx_reset
+set_mtime "$_Dst" 1000000000
+w2u_verify_step 2>/dev/null
+t_assert_eq "sauber" "$_VerifyState" "(a2) abweichende mtime der Zielwurzel: Ausnahme greift trotzdem"
+t_assert_eq "8" "$(LC_ALL=C grep -c . "$_LogDir/verify-ausnahmen.log" 2>/dev/null || echo 0)" "(a2) 8 Ausnahmen trotz abweichender Wurzel-mtime"
+
 # Gegenprobe gegen eine vertauschte Grenze: +2147483648 ist KEINE Klemmgrenze.
 fx_reset
 set_mtime "$_Dst/100Bild/7/00004AB1.PDF" 2147483648
@@ -219,6 +228,7 @@ for _A in "\$@"; do
             doppelt) _O="\$("$_RealRsync" "\$@")"; printf '%s\n%s\n' "\$_O" "\$(printf '%s\n' "\$_O" | head -n 1)"; exit 0 ;;
             fremd) "$_RealRsync" "\$@"; printf '>f+++++++++ fremd.pdf\n'; exit 0 ;;
             gt) "$_RealRsync" "\$@" | sed 's/^\./>/'; exit 0 ;;
+            dirzeile) "$_RealRsync" "\$@"; printf '.d..t...... 100Bild/3/\n'; exit 0 ;;
         esac
     fi
 done
@@ -226,7 +236,7 @@ exec "$_RealRsync" "\$@"
 EOF
 chmod +x "$_Fake/rsync"
 _RsyncBin="$_Fake/rsync"
-for _M in rc23 rc23voll leer halb doppelt fremd gt; do
+for _M in rc23 rc23voll leer halb doppelt fremd gt dirzeile; do
     fx_reset
     printf '%s\n' "$_M" > "$_Fake/mode"
     w2u_verify_step 2>/dev/null
@@ -318,6 +328,8 @@ for _Loc in en_US.UTF-8 C; do
     LC_ALL="$_Loc" w2u_verify_step 2>/dev/null
     t_assert_eq "sauber" "$_VerifyState" "(g) Umlaut + Leerzeichen, LC_ALL=$_Loc: Ausnahme greift"
     t_assert_eq "9" "$(LC_ALL=C grep -c . "$_LogDir/verify-ausnahmen.log" 2>/dev/null || echo 0)" "(g) LC_ALL=$_Loc: 9 Ausnahmen"
+    # Der Name steht entschluesselt drin (wie ls ihn zeigt), nicht als \#ooo.
+    t_assert_contains "$(cat "$_LogDir/verify-ausnahmen.log" 2>/dev/null)" "Ärzte Brief/Schöne Grüße 1.PDF	$_Lo" "(g) LC_ALL=$_Loc: Name im Klartext in der Ausnahmenliste"
     # und mit Inhaltsunterschied an genau dieser Datei: FAIL
     printf 'UmlauT\n' > "$_Dst/Ärzte Brief/Schöne Grüße 1.PDF"
     set_mtime "$_Dst/Ärzte Brief/Schöne Grüße 1.PDF" "$_Lo"
