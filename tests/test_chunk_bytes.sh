@@ -108,6 +108,12 @@ _Big="$(while read -r _C; do
     grep -c 'Riesig/.*/bild' "$_C" | awk '$1 > 1'
 done < "$_TmpDir/chunks.list")"
 t_assert_eq "" "$_Big" "kein Chunk mit mehreren 100-MB-Dateien"
+# Issue #18 (C1): Bytetabelle fuer die Restzeit, eine Zeile je Chunk, Summe =
+# Gesamt aus dem Listing (30 x 100 MiB + 40 x 1 MiB + 2 KB).
+t_assert_eq "$_N" "$(grep -c . "$_TmpDir/chunks.bytes" 2>/dev/null)" "C1: chunks.bytes hat eine Zeile je Chunk"
+t_assert_eq "3187673088" "$(awk -F '\t' '{ s += $2 } END { printf "%.0f", s }' "$_TmpDir/chunks.bytes" 2>/dev/null)" "C1: Summe chunks.bytes = Gesamt aus dem Listing"
+_First="$(head -n 1 "$_TmpDir/chunks.bytes" 2>/dev/null | cut -f 1)"
+t_assert_eq "$(basename "$(head -n 1 "$_TmpDir/chunks.list")")" "$_First" "C1: Spalte 1 ist der Chunkname wie in der Ergebnisdatei"
 
 # Ohne brauchbares Listing (leer): Fallback-Signal rc 1, nichts registriert.
 _TmpDir="$_TmpRoot/t2"

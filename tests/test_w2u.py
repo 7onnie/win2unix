@@ -371,6 +371,88 @@ class TestState(Base):
         self.assertEqual(self.w2u.job_state("j1")["eta"], "")
 
 
+    # ---- Issue #18: Restzeit nach Bytes ------------------------------------
+    def _running(self):
+        self.show("j1", ActiveState="active", SubState="running", NRestarts=0,
+                  UnitFileState="enabled", ExecMainStatus=0)
+
+    def test_eta_basis(self):
+        import time
+        now = int(time.time())
+        self._running()
+        # W1: Bytes -> ohne Tilde
+        self.st(phase="parallel", chunks_total=10, chunks_done=4, eta=7200, eta_at=now,
+                eta_basis="bytes", updated=now)
+        self.assertEqual(self.w2u.job_state("j1")["eta"], "00:02:00")
+        self.st(phase="parallel", chunks_total=10, chunks_done=4, eta=7200, eta_at=now,
+                eta_basis="bytes-bloecke", updated=now)
+        self.assertEqual(self.w2u.job_state("j1")["eta"], "00:02:00")
+        # W2: Chunk-Rueckfall -> grob, mit Tilde
+        self.st(phase="parallel", chunks_total=10, chunks_done=4, eta=7200, eta_at=now,
+                eta_basis="chunks", updated=now)
+        self.assertEqual(self.w2u.job_state("j1")["eta"], "~00:02:00")
+        # W3: Neustart, vorhandene Chunks werden geprueft
+        self.st(phase="parallel", chunks_total=10, chunks_done=4, eta="", eta_at=now,
+                eta_basis="prueft", updated=now)
+        self.assertEqual(self.w2u.job_state("j1")["eta"], "prüft")
+        # stockt bleibt stockt
+        self.st(phase="parallel", chunks_total=10, chunks_done=4, eta="stockt", eta_at=now,
+                eta_basis="bytes", updated=now)
+        self.assertEqual(self.w2u.job_state("j1")["eta"], "stockt")
+        # W4: Vorlauf, Chunk-Rueckfall
+        self.st(phase="neu-zuerst", new_total=5, new_chunks=10, new_done=4, eta=7200, eta_at=now,
+                eta_basis="chunks", updated=now)
+        self.assertEqual(self.w2u.job_state("j1")["eta"], "neu ~00:02:00")
+        # W5: alter pull.sh ohne eta_basis -> wie bisher
+        self.st(phase="parallel", chunks_total=10, chunks_done=4, eta=7200, eta_at=now, updated=now)
+        self.assertEqual(self.w2u.job_state("j1")["eta"], "00:02:00")
+
+    def test_progress_bytes(self):
+        # W6: Prozent aus den Bytes
+        self.st(phase="parallel", chunks_total=95, chunks_done=0, bytes_total=100, bytes_open=63,
+                updated=1)
+        self.assertEqual(self.w2u.job_state("j1")["progress"], "0/95 37%")
+        # W7: ohne bytes_total wie bisher
+        self.st(phase="parallel", chunks_total=95, chunks_done=0, bytes_total="", bytes_open="",
+                updated=1)
+        self.assertEqual(self.w2u.job_state("j1")["progress"], "0/95")
+        # Vorlauf: Prozent hinter der Dateizahl
+        self.st(phase="neu-zuerst", new_total=250064, new_chunks=10, new_done=4, bytes_total=1000,
+                bytes_open=630, updated=1)
+        self.assertEqual(self.w2u.job_state("j1")["progress"], "neu 4/10 (250k) 37%")
+        # nach der Phase (Sweep, Verify, done): keine Prozent aus alten Feldern
+        self.st(phase="sweep", chunks_total=95, chunks_done=95, bytes_total=100, bytes_open=63,
+                updated=1)
+        self.assertEqual(self.w2u.job_state("j1")["progress"], "95/95")
+
+    def test_rest_cell_fits(self):
+        # W8: "neu ~00:02:00" passt in die 13 Zeichen der REST-Spalte
+        import time
+        now = int(time.time())
+        self._running()
+        self.st(phase="neu-zuerst", new_total=5, new_chunks=10, new_done=4, eta=7200, eta_at=now,
+                eta_basis="chunks", updated=now)
+        s = self.w2u.job_state("j1")
+        row = self.w2u.render_rows([s], {})[0]
+        self.assertIn("neu ~00:02:00", row)
+
+    def test_rest_prueft_mit_chunk_eta(self):
+        # Review #18: beim Neustart (prueft) bleibt die Chunk-Restzeit sichtbar,
+        # grob mit "~"; ohne Zahl steht "prüft". Passt mit "neu " in 13 Zeichen.
+        import time
+        now = int(time.time())
+        self._running()
+        self.st(phase="neu-zuerst", new_total=5, new_chunks=10, new_done=4, eta=2700, eta_at=now,
+                eta_basis="prueft", updated=now)
+        s = self.w2u.job_state("j1")
+        self.assertEqual(s["eta"], "neu ~00:00:45")
+        row = self.w2u.render_rows([s], {})[0]
+        self.assertIn("neu ~00:00:45", row)
+        self.assertEqual(self.w2u._fmt_rest("", "prueft"), "prüft")
+        self.assertEqual(self.w2u._fmt_rest("stockt", "prueft"), "prüft")
+        self.assertEqual(self.w2u._fmt_rest("2700", "prueft"), "~00:00:45")
+
+
 class TestEtaFormat(Base):
     def test_fmt(self):
         f = self.w2u.fmt_eta
@@ -411,6 +493,17 @@ class TestRender(Base):
         self.assertIn("02:03:00", rows[0])
         self.assertIn("erledigt ✓", rows[1])
         self.assertEqual(len(rows[0]), len(rows[1]))
+
+    def test_fortschritt_schneidet_kein_wort(self):
+        # Review #18: "neu 1200/2500 (250k) 37%" + GB + Rate passt nicht in 36
+        # Zeichen. Statt "... 1297.3 GB 4" faellt die Rate ganz weg.
+        st = {"name": "j", "src": "rsync://h/f/X", "label": "läuft", "phase": "neu-zuerst",
+              "progress": "neu 1200/2500 (250k) 37%", "gb": "1297.3 GB", "restarts": "0", "eta": ""}
+        row = self.w2u.render_rows([st], {"j": "40 MB/s"})[0]
+        self.assertIn("neu 1200/2500 (250k) 37% 1297.3 GB  ", row)
+        st2 = dict(st, phase="parallel", progress="1200/2500 37%")
+        row2 = self.w2u.render_rows([st2], {"j": "140 MB/s"})[0]
+        self.assertIn("1200/2500 37% 1297.3 GB 140 MB/s", row2)
 
 
 class TestTuiSafe(Base):

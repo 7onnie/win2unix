@@ -48,7 +48,7 @@
 #                main                           der Ablauf, und nur er
 # ---------------------------------------------------------------------------
 
-W2U_VERSION="0.4.0"
+W2U_VERSION="0.4.1"
 
 # ---------- Konfiguration (Zero-Touch: alles hier, keine Rueckfragen) ----------
 _JobCnt=0              # 0 = Auto-Messung (Spec 5.4)
@@ -82,6 +82,18 @@ _ThresholdFactor=4     # SCHWELLE = _ThresholdFactor * _PMax (Spec 5.3)
 _ByteChunkFactor=16    # Byte-Zerlegung (#17): Zielgroesse = Gesamt / (Faktor * _PMax)
 _ByteChunkMin=104857600  # ... aber mindestens 100 MB je Chunk
 _ByteChunkLines=5000   # ... und hoechstens so viele Eintraege je Chunk
+_ProbeChunkMax=1073741824  # Issue #18: Messchunks der Auto-Messung hoechstens 1 GiB -
+                       # auf 18-GB-Chunks dauerte die Messung Stunden
+_EtaDuPause=300        # Issue #18: Sekunden Pause zwischen zwei du-Messungen fuer die
+                       # Restzeit (mindestens; dauert ein du laenger, ruht der Takt
+                       # so lange wie das du). Test: W2U_DU_PAUSE
+_EtaFlatKb=1024        # Zuwachs darunter gilt als "keine Bytes" (Stillstand)
+_EtaCutPct=5           # Langfenster: ein du-Schritt unter so viel Prozent der
+                       # Kurzfenster-Rate gilt als Stillstand und schneidet (ein
+                       # Rinnsal nach einem Neustart ist kein Transfer)
+_EtaSkipDiv=10         # Neustart erkennen: waechst das Ziel um weniger als 1/n der
+                       # Bytes der im Kurzfenster fertigen Chunks, ueberspringt
+                       # rsync Vorhandenes ("prueft"), statt zu kopieren
 _MaxItems=200000       # Notbremse gegen explodierende Ebenen
 _RsyncBin=""           # leer = automatisch suchen
 _LogDir=""             # leer = unter dem Zielverzeichnis anlegen
@@ -137,6 +149,10 @@ _StatusFile=""        # leer = keine Statusdatei
 _StatusReady=0        # 1, sobald sie angelegt ist (w2u_die schreibt erst dann)
 _Parsing=0            # 1 waehrend w2u_parse_args -> w2u_die endet mit Exit 3
 _HbPid=""             # Hintergrund-Herzschlag, der Fortschritt nachtraegt
+_DuPid=""             # Hintergrund-du-Takt fuer die Byte-Restzeit (Issue #18)
+_DuApp=""             # du-Schreibweise fuer scheinbare Groesse: --apparent-size,
+                      # -A oder none; leer = noch nicht erkannt
+_DuBasis=""           # app (scheinbare Groesse) oder bloecke (Rueckfall)
 # --chown U:G (Issue #12): Besitzer schon beim Schreiben, nach PASS chown -R.
 _Chown=""             # wie angegeben, z.B. tomedo:tomedo
 _ChownIds=""          # numerisch aufgeloest, uid:gid (pull.sh nutzt --numeric-ids)
@@ -274,7 +290,9 @@ w2u_parse_listing() {
 # ersetzt, "updated" immer neu gesetzt. Atomar: erst eine Zwischendatei im
 # selben Verzeichnis, dann mv - die TUI liest nie eine halbe Datei.
 # Zeilenumbrueche in Werten werden zu Leerzeichen (eine Zeile = ein Schluessel).
-# Testhaken: W2U_STATUS_TRACE bekommt jeden Phasenwechsel angehaengt.
+# Testhaken: W2U_STATUS_TRACE bekommt jeden Phasenwechsel angehaengt, die
+# Datei "$W2U_STATUS_TRACE.kv" zusaetzlich phase, bytes_total, bytes_open,
+# eta_basis und kb_dst_at als key=value (Issue #18) - in der Reihenfolge des Schreibens.
 w2u_status() {
     [ -n "$_StatusFile" ] || return 0
     local _Tmp _Pair _Keys="|" _Line _Key _Lk="${_StatusFile}.lk" _Try=0 _Locked=0
@@ -296,6 +314,17 @@ w2u_status() {
         sleep 0.05 2>/dev/null || sleep 1
     done
     [ "$_Try" -ge 100 ] || _Locked=1
+    # Phasen-Sperre (Herzschlag): steht in der Datei eine andere Phase als
+    # _StatusOnlyPhase, nichts schreiben, rc 1.
+    if [ -n "${_StatusOnlyPhase:-}" ] && [ -f "$_StatusFile" ]; then
+        _Line="$(sed -n 's/^phase=//p' "$_StatusFile" 2>/dev/null | tail -n 1)"
+        if [ "$_Line" != "$_StatusOnlyPhase" ]; then
+            if [ "$_Locked" -eq 1 ]; then
+                rmdir "$_Lk" 2>/dev/null || true
+            fi
+            return 1
+        fi
+    fi
     _Tmp="$(mktemp "${_StatusFile}.tmp.XXXXXX" 2>/dev/null)" || _Tmp="${_StatusFile}.tmp.$$.${BASHPID:-$RANDOM}"
     # mktemp legt 0600 an. Der Dienst schreibt als root, die TUI liest als
     # Bediener - ohne das sah sie nur "-" (0.3.2, auf dem Zielrechner gefunden).
@@ -329,13 +358,18 @@ w2u_status() {
             case "$_Pair" in
                 phase=*) printf '%s\n' "${_Pair#phase=}" >> "$W2U_STATUS_TRACE" ;;
             esac
+            case "$_Pair" in
+                phase=*|bytes_total=*|bytes_open=*|eta_basis=*|kb_dst_at=*)
+                    printf '%s\n' "$_Pair" >> "$W2U_STATUS_TRACE.kv"
+                    ;;
+            esac
         done
     fi
     return 0
 }
 
-# Herzschlag: alle 30 s den Fortschritt nachtragen (erledigte Chunks), alle
-# 5 min die belegten KB am Ziel (du ist auf Millionen Dateien teuer). Laeuft als
+# Herzschlag: alle 30 s den Fortschritt nachtragen (erledigte Chunks, Restzeit)
+# und das juengste Sample des du-Takts (w2u_du_start, Issue #18). Laeuft als
 # Hintergrundprozess bis w2u_cleanup ihn beendet. So sieht die TUI auch in
 # langen Phasen (ein Sweep ueber Stunden), dass der Lauf lebt.
 #
@@ -425,19 +459,428 @@ w2u_eta_sample() {
     fi
 }
 
+# ---- Restzeit nach Bytes (Issue #18) ------------------------------------------
+# 95 Chunks zu 18 GB zeigten lange "stockt" und 0/95: die Restzeit oben zaehlt
+# fertige Chunks, und im 10-min-Fenster wurde keiner fertig. Deshalb jetzt:
+#   offen  = Summe der Bytes aller Chunks OHNE Ergebniszeile (Bytetabelle der
+#            Phase aus dem Vorlauf-Listing gegen die Ergebnisdatei)
+#   Rate   = Zuwachs der du-Samples am Ziel DIESES Auftrags (nicht df: auf
+#            derselben Platte koennen andere Transfers laufen)
+#   Rest   = offen / Rate, die langsamere aus 60-min- und 10-min-Fenster.
+# du liefert nur die RATE, nie den Stand: Neustart, Fremddaten am Ziel und
+# Ausschluesse verfaelschen den Stand so nicht. Die Schaetzung liegt hoechstens
+# um die laufenden Chunks (P x groesster Chunk) zu hoch. Ohne Bytetabelle
+# (Zeilen-Zerlegung, kein Listing) oder ohne frisches du-Sample gilt die
+# Chunk-Restzeit von oben (w2u_eta / w2u_eta_sample, unveraendert).
+
+# w2u_open_bytes TABELLE ERGEBNIS -> "gesamt offen" in Bytes, oder leer, wenn
+# die Tabelle fehlt. Tabelle: "chunkname<TAB>bytes", Ergebnisdatei: Spalte 1
+# ist der Chunkname (doppelte und fremde Zeilen sind egal). %.0f statt %d:
+# mawk kappt %d bei 2^31.
+w2u_open_bytes() {
+    local _Table="$1" _Res="$2"
+    [ -s "$_Table" ] || return 0
+    awk -F '\t' -v _ResF="$_Res" '
+        BEGIN {
+            while ((getline _L < _ResF) > 0) {
+                split(_L, _A, "\t")
+                if (_A[1] != "") done[_A[1]] = 1
+            }
+            close(_ResF)
+        }
+        $1 == "" { next }
+        {
+            tot += $2
+            if (!($1 in done)) op += $2
+        }
+        END { printf "%.0f %.0f\n", tot, op }
+    ' "$_Table"
+    return 0
+}
+
+# w2u_byte_eta SAMPLES JETZT OFFEN_KB -> eine Zeile "zustand eta rate basis",
+# Zustand zuerst, fehlende Werte als "-" (ein leeres Feld verschoebe beim
+# Einlesen alle folgenden). Zustaende:
+#   ok    Restzeit in s und Rate in KB/s
+#   warm  noch keine 10 min Messung (nach Start oder nach einem Stillstand)
+#   flat  ueber das Kurzfenster kein Byte-Zuwachs
+#   skip  Zuwachs nur ein Rinnsal gegen die Bytes fertiger Chunks (Neustart)
+#   none  kein du-Sample im 60-min-Fenster
+# Samples: "zeit kb basis" je Zeile (basis app|bloecke, vom du-Takt).
+# Faellt KB oder die Zeit gegenueber dem Vorgaenger (Stage-out benennt um,
+# rsync raeumt Tempdateien ab, Neustart, Uhrsprung), beginnt die Reihe neu.
+# Das Langfenster beginnt nach dem letzten Stillstand: sonst drueckte die
+# flache Ueberspring-Phase nach einem Neustart die Rate eine Stunde lang.
+# Stillstand heisst dort: Schritt unter _EtaFlatKb ODER unter _EtaCutPct der
+# Kurzfenster-Rate - ein Rinnsal geaenderter Dateien beim Ueberspringen ist
+# kein Transfer (Review #18).
+# Das Fenster haengt am juengsten Sample, nicht an "jetzt": braucht du 20 min,
+# liegen Samples 40 min auseinander, und ab "jetzt" gerechnet fiele das
+# vorige staendig heraus (Review #18). "none" nur, wenn auch das juengste
+# Sample aelter als das Fenster ist.
+# HISTORIE (optional): "zeit:offen_kb ..." je Herzschlag-Takt. Waechst das Ziel
+# im Kurzfenster um weniger als 1/_EtaSkipDiv der Bytes, deren Chunks in
+# derselben Spanne fertig wurden, ist das Ueberspringen nach einem Neustart
+# -> skip (das Bytewachstum ist dann kein Mass fuer den Rest). Eigener Zustand,
+# nicht flat: Bytes kommen an, "stockt" waere falsch - auch wenn im
+# nachhinkenden du-Fenster noch Chunks schliessen, die laengst durch sind.
+w2u_byte_eta() {
+    local _Samples="$1" _Now="$2" _OpenKb="$3" _Hist="${4:-}"
+    if [ ! -s "$_Samples" ]; then
+        echo "none - - -"
+        return 0
+    fi
+    awk -v _Now="$_Now" -v _Open="$_OpenKb" -v _Win="$_EtaWindow" \
+        -v _Warm="$_EtaWarmup" -v _Flat="$_EtaFlatKb" -v _CutPct="$_EtaCutPct" \
+        -v _SkipDiv="$_EtaSkipDiv" -v _Hist="$_Hist" '
+        # Offene KB laut Historie zur Zeit t: letzter Eintrag bis t, sonst der
+        # frueheste (unterschaetzt die fertigen Bytes - im Zweifel kein "prueft").
+        function open_at(t,    i, v) {
+            v = -1
+            for (i = 1; i <= hn; i++) {
+                if (HT[i] <= t) v = HO[i]
+            }
+            if (v < 0 && hn > 0) v = HO[1]
+            return v
+        }
+        BEGIN {
+            hn = 0
+            m = split(_Hist, _P, " ")
+            for (i = 1; i <= m; i++) {
+                if (split(_P[i], _Q, ":") == 2 && _Q[1] ~ /^[0-9]+$/ && _Q[2] ~ /^[0-9]+$/) {
+                    hn++
+                    HT[hn] = _Q[1] + 0
+                    HO[hn] = _Q[2] + 0
+                }
+            }
+        }
+        $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ { next }
+        {
+            t = $1 + 0
+            k = $2 + 0
+            if (n > 0 && (k < K[n] || t < T[n])) n = 0
+            n++
+            T[n] = t
+            K[n] = k
+            B[n] = $3
+        }
+        END {
+            if (n == 0 || _Now - T[n] > _Win) { print "none - - -"; exit }
+            f = 1
+            while (f < n && T[n] - T[f] > _Win) f++
+            bas = (B[n] == "bloecke") ? "bytes-bloecke" : "bytes"
+            if (_Open + 0 <= 0) { print "ok 0 - " bas; exit }
+            # Kurzfenster: juengstes Sample, das mindestens _Warm alt ist.
+            j = 0
+            for (i = n; i >= f; i--) {
+                if (T[n] - T[i] >= _Warm) { j = i; break }
+            }
+            if (j == 0) { print "warm - - " bas; exit }
+            if (K[n] - K[j] < _Flat) { print "flat - - " bas; exit }
+            if (hn > 0) {
+                fin = open_at(T[j]) - open_at(T[n])
+                if (fin > 0 && (K[n] - K[j]) * _SkipDiv < fin) { print "skip - - " bas; exit }
+            }
+            rk = (K[n] - K[j]) / (T[n] - T[j])
+            # Langfenster ab dem letzten Stillstand (absolut oder relativ).
+            s = f
+            for (i = n; i > f; i--) {
+                d = K[i] - K[i - 1]
+                if (d < _Flat || d * 100 < rk * _CutPct * (T[i] - T[i - 1])) { s = i; break }
+            }
+            if (T[n] - T[s] < _Warm) { print "warm - - " bas; exit }
+            rl = (K[n] - K[s]) / (T[n] - T[s])
+            r = (rk < rl) ? rk : rl
+            printf "ok %.0f %.0f %s\n", _Open / r, r, bas
+        }
+    ' "$_Samples"
+    return 0
+}
+
+# w2u_chunks_moved JETZT ERLEDIGT: rc 0, wenn der Chunk-Zaehler (Fenster
+# _EtaT/_EtaD aus w2u_eta_sample) in den letzten _EtaWarmup Sekunden gestiegen
+# ist - oder wenn das unbekannt ist (dann wird nicht "stockt" behauptet).
+w2u_chunks_moved() {
+    local _Now="$1" _Done="$2" _I _J=-1
+    _I=$(( ${#_EtaT[@]} - 1 ))
+    while [ "$_I" -ge 0 ]; do
+        if [ $((_Now - _EtaT[_I])) -ge "$_EtaWarmup" ]; then
+            _J="$_I"
+            break
+        fi
+        _I=$((_I - 1))
+    done
+    if [ "$_J" -lt 0 ]; then
+        return 0
+    fi
+    [ "$_Done" -gt "${_EtaD[$_J]}" ]
+}
+
+# w2u_eta_pick PHASE JETZT ERLEDIGT TABELLE ERGEBNIS SAMPLES [CHUNKS_GESAMT]
+# Entscheidung je Herzschlag-Takt. Ergebnis in _Eta, _EtaBasis, _BytesOpen,
+# _RateKbs (wie w2u_eta_sample ueber Variablen, kein stdout):
+#   keine Tabelle / gesamt 0, oder kein frisches du-Sample -> Chunk-Restzeit, chunks
+#   offen = 0                                -> 0, bytes
+#   Bytes wachsen seit 10 min                -> Restzeit, bytes / bytes-bloecke
+#   Messung noch keine 10 min                -> Chunk-Restzeit, chunks; ohne
+#                                               Zahl (auch "stockt") leer, bytes
+#   keine Bytes (oder nur ein Rinnsal gegen  -> Chunk-Restzeit oder leer, prueft
+#   die fertigen Chunks), Chunks fertig         (Neustart: rsync ueberspringt
+#                                               Vorhandenes)
+#   keine Bytes und kein Chunk               -> stockt, bytes
+# In warm und prueft gilt nur eine ZAHL aus der Chunk-Schaetzung: ihr "stockt"
+# bei 0/95 nach 10 min war genau der Fehler aus #18 (Review #18).
+# CHUNKS_GESAMT fehlt -> Zeilenzahl der Tabelle. w2u_eta_sample laeuft immer
+# mit: es haelt das Chunk-Fenster fuer den Rueckfall und fuer "prueft".
+# Dazu die Historie der offenen KB je Takt (_EtaHT/_EtaHO) fuer w2u_byte_eta.
+w2u_eta_pick() {
+    local _Phase="$1" _Now="$2" _Done="$3" _Table="$4" _Res="$5" _Samples="$6" _Total="${7:-}"
+    local _Ob _Tot _Open _OpenKb _St _E _R _B _ChunkEta _Hist _I _Last
+    _Eta=""
+    _EtaBasis=""
+    _BytesOpen=""
+    _RateKbs=""
+    case "$_Phase" in
+        parallel|neu-zuerst) ;;
+        *) return 0 ;;
+    esac
+    if [ -z "$_Total" ] && [ -s "$_Table" ]; then
+        _Total="$(grep -c . "$_Table")" || _Total=""
+    fi
+    w2u_eta_sample "$_Phase|$_Total" "$_Now" "$_Done"
+    _ChunkEta=""
+    case "$_Eta" in
+        ''|*[!0-9]*) ;;
+        *) _ChunkEta="$_Eta" ;;
+    esac
+    _EtaBasis="chunks"
+    _Ob="$(w2u_open_bytes "$_Table" "$_Res")"
+    _Tot="${_Ob% *}"
+    _Open="${_Ob#* }"
+    case "$_Tot" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    case "$_Open" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    if [ "$_Tot" -le 0 ]; then
+        return 0
+    fi
+    _BytesOpen="$_Open"
+    if [ "$_Open" -le 0 ]; then
+        _Eta=0
+        _EtaBasis="bytes"
+        return 0
+    fi
+    _OpenKb=$(( (_Open + 1023) / 1024 ))
+    # Historie: neu bei anderer Phase/Gesamtzahl oder wenn offen waechst;
+    # aelter als drei Fenster faellt weg (das Fenster haengt am juengsten
+    # du-Sample und reicht so hoechstens zwei Fenster zurueck).
+    _Last=$(( ${#_EtaHO[@]} - 1 ))
+    if [ "$_EtaHKey" != "$_Phase|$_Total" ] || { [ "$_Last" -ge 0 ] && [ "$_OpenKb" -gt "${_EtaHO[$_Last]}" ]; }; then
+        _EtaHKey="$_Phase|$_Total"
+        _EtaHT=()
+        _EtaHO=()
+    fi
+    _EtaHT[${#_EtaHT[@]}]="$_Now"
+    _EtaHO[${#_EtaHO[@]}]="$_OpenKb"
+    _I=0
+    while [ "$_I" -lt "${#_EtaHT[@]}" ] && [ $((_Now - _EtaHT[_I])) -gt $((3 * _EtaWindow)) ]; do
+        _I=$((_I + 1))
+    done
+    if [ "$_I" -gt 0 ]; then
+        _EtaHT=( "${_EtaHT[@]:$_I}" )
+        _EtaHO=( "${_EtaHO[@]:$_I}" )
+    fi
+    _Hist=""
+    _I=0
+    while [ "$_I" -lt "${#_EtaHT[@]}" ]; do
+        _Hist="$_Hist ${_EtaHT[$_I]}:${_EtaHO[$_I]}"
+        _I=$((_I + 1))
+    done
+    set -- $(w2u_byte_eta "$_Samples" "$_Now" "$_OpenKb" "$_Hist")
+    _St="${1:-none}"
+    _E="${2:--}"
+    _R="${3:--}"
+    _B="${4:--}"
+    case "$_St" in
+        ok)
+            _Eta="$_E"
+            _RateKbs="$_R"
+            [ "$_RateKbs" = "-" ] && _RateKbs=""
+            _EtaBasis="$_B"
+            ;;
+        warm)
+            if [ -n "$_ChunkEta" ]; then
+                _Eta="$_ChunkEta"
+                _EtaBasis="chunks"
+            else
+                _Eta=""
+                _EtaBasis="$_B"
+            fi
+            ;;
+        skip)
+            _Eta="$_ChunkEta"
+            _EtaBasis="prueft"
+            ;;
+        flat)
+            if w2u_chunks_moved "$_Now" "$_Done"; then
+                _Eta="$_ChunkEta"
+                _EtaBasis="prueft"
+            else
+                _Eta="stockt"
+                _EtaBasis="$_B"
+            fi
+            ;;
+        *)
+            # none: Chunk-Restzeit aus w2u_eta_sample bleibt stehen.
+            ;;
+    esac
+    return 0
+}
+
+# ---- du-Takt fuer die Rate (Issue #18) --------------------------------------
+# Schreibweise fuer die scheinbare Groesse einmal je Prozess erkennen: GNU du
+# (Debian) kennt --apparent-size, BSD du (macOS) -A. Ohne scheinbare Groesse
+# zaehlt du Bloecke - 4 Mio. kleine Dateien sind dann viele GB Verschnitt, die
+# Rate waere zu optimistisch (sichtbar als eta_basis=bytes-bloecke).
+# Geprobt an /dev/null, nicht am Ziel: kostet nichts, und das Ziel gibt es beim
+# ersten Lauf (--anlegen) vor dem Preflight vielleicht noch nicht - "none" bliebe
+# dann faelschlich fuer den ganzen Lauf stehen. Kein "du ... | grep -q": unter
+# pipefail ein SIGPIPE-Fehlalarm (#20).
+# Dazu nice/ionice: du ist auf Millionen Dateien ein langer Metadaten-Lauf und
+# soll den Transfer nicht ausbremsen. ionice gibt es auf macOS nicht; es wird
+# nur genommen, wenn es hier auch wirklich darf.
+w2u_du_flag() {
+    local _Out
+    if [ -z "$_DuApp" ]; then
+        _Out="$(du -sk --apparent-size /dev/null 2>/dev/null)" || _Out=""
+        _Out="${_Out%%[!0-9]*}"
+        if [ -n "$_Out" ]; then
+            _DuApp="--apparent-size"
+        else
+            _Out="$(du -skA /dev/null 2>/dev/null)" || _Out=""
+            _Out="${_Out%%[!0-9]*}"
+            if [ -n "$_Out" ]; then
+                _DuApp="-A"
+            else
+                _DuApp="none"
+            fi
+        fi
+    fi
+    if [ "$_DuApp" = "none" ]; then
+        _DuBasis="bloecke"
+    else
+        _DuBasis="app"
+    fi
+    _DuCmd=( nice -n 19 du -skH )
+    if command -v ionice >/dev/null 2>&1 && ionice -c3 true >/dev/null 2>&1; then
+        _DuCmd=( ionice -c3 "${_DuCmd[@]}" )
+    fi
+    if [ "$_DuApp" != "none" ]; then
+        _DuCmd=( "${_DuCmd[@]}" "$_DuApp" )
+    fi
+    return 0
+}
+
+# Wie w2u_dst_kb (gleiches Ziel, -H, leer statt 0 bei Fehler, rc immer 0), aber
+# scheinbare Groesse (Rueckfall Bloecke, dann _DuBasis=bloecke). w2u_dst_kb
+# bleibt fuer die Auto-Messung und den Bericht - dort zaehlen nur Differenzen.
+w2u_dst_kb_app() {
+    local _Kb
+    w2u_du_flag
+    _Kb="$("${_DuCmd[@]}" "${_WorkRoot:-$_DstRoot}" 2>/dev/null | awk 'NR == 1 { print $1 }')" || _Kb=""
+    case "$_Kb" in
+        ''|*[!0-9]*) _Kb="" ;;
+    esac
+    printf '%s\n' "$_Kb"
+    return 0
+}
+
+# Eigener Hintergrund-Takt fuer du: auf Millionen Dateien dauert es Minuten,
+# und frueher blockierte es alle 10 Takte den Herzschlag. Je Messung eine Zeile
+# "zeit kb basis" in $_TmpDir/du.samples, Zeit = MITTE der Messung (du laeuft
+# ueber einen wachsenden Baum). Pause mindestens _EtaDuPause, und mindestens so
+# lang wie das letzte du - so ist hoechstens die Haelfte der Zeit du. Erste
+# Messung sofort. Schreibt NICHT in die Statusdatei: einziger Hintergrund-
+# Schreiber bleibt der Herzschlag.
+# du und sleep laufen als eigene Kinder mit "wait": so wirkt ein TERM sofort
+# (bash fuehrt den Trap waehrend "wait" aus, nicht erst nach dem Kind), und der
+# Trap nimmt das Kind mit - keine du-Waise, kein sleep, das die Ausgabe des
+# Aufrufers offenhaelt. $_TmpDir/du.pid ist der Rueckhalt fuer w2u_du_stop.
+w2u_du_start() {
+    [ -n "$_StatusFile" ] || return 0
+    (
+        set +e
+        _DuChild=""
+        trap 'if [ -n "$_DuChild" ]; then kill "$_DuChild" 2>/dev/null; fi; exit 0' TERM INT
+        w2u_du_flag
+        while kill -0 $$ 2>/dev/null; do
+            _T0="$(date +%s)"
+            "${_DuCmd[@]}" "${_WorkRoot:-$_DstRoot}" > "$_TmpDir/du.out" 2>/dev/null &
+            _DuChild=$!
+            echo "$_DuChild" > "$_TmpDir/du.pid"
+            wait "$_DuChild"
+            _DuChild=""
+            rm -f "$_TmpDir/du.pid"
+            _T1="$(date +%s)"
+            _Kb="$(awk 'NR == 1 { print $1 }' "$_TmpDir/du.out" 2>/dev/null)"
+            case "$_Kb" in
+                ''|*[!0-9]*) ;;
+                *)
+                    if [ "$_T1" -ge "$_T0" ]; then
+                        printf '%s %s %s\n' $(( (_T0 + _T1) / 2 )) "$_Kb" "$_DuBasis" >> "$_TmpDir/du.samples"
+                    fi
+                    ;;
+            esac
+            _Pause="${W2U_DU_PAUSE:-$_EtaDuPause}"
+            if [ $((_T1 - _T0)) -gt "$_Pause" ]; then
+                _Pause=$((_T1 - _T0))
+            fi
+            sleep "$_Pause" &
+            _DuChild=$!
+            wait "$_DuChild"
+            _DuChild=""
+        done
+    ) < /dev/null > /dev/null 2>&1 &
+    _DuPid=$!
+    return 0
+}
+
+# Beendet den du-Takt samt laufendem du. Vor dem Herzschlag, vor dem Urteil.
+w2u_du_stop() {
+    local _P
+    if [ -n "$_DuPid" ]; then
+        kill "$_DuPid" 2>/dev/null || true
+        wait "$_DuPid" 2>/dev/null || true
+        _DuPid=""
+    fi
+    if [ -n "$_TmpDir" ] && [ -s "$_TmpDir/du.pid" ]; then
+        _P="$(cat "$_TmpDir/du.pid" 2>/dev/null)" || _P=""
+        case "$_P" in
+            ''|*[!0-9]*) ;;
+            *) kill "$_P" 2>/dev/null || true ;;
+        esac
+        rm -f "$_TmpDir/du.pid"
+    fi
+    return 0
+}
+
 w2u_heartbeat_start() {
     [ -n "$_StatusFile" ] || return 0
     (
         set +e
-        _Tick=0
         _EtaKey=""
         _EtaT=()
         _EtaD=()
+        _EtaHKey=""
+        _EtaHT=()
+        _EtaHO=()
+        _HbLastDuT=""
         while sleep "${W2U_HEARTBEAT_SECS:-30}"; do
             # $$ ist im Subshell der Hauptprozess. Ist er tot (kill -9), darf
             # der Herzschlag nicht weiter "lebt" melden.
             kill -0 $$ 2>/dev/null || exit 0
-            _Tick=$((_Tick + 1))
             # Der Pfad direkt, nicht $_ResultFile: diese Subshell startet vor dem
             # Preflight, _ResultFile wird erst danach gesetzt und waere hier
             # fuer immer leer (Review-Fund: chunks_done blieb 0, REST "stockt").
@@ -447,24 +890,58 @@ w2u_heartbeat_start() {
             # Phase und Gesamtzahl setzt der Hauptprozess NACH dem Start dieser
             # Subshell - sie stehen nur in der Statusdatei.
             _HbPhase="$(sed -n 's/^phase=//p' "$_StatusFile" 2>/dev/null | tail -n 1)"
-            _Eta=""
+            _HbNow="$(date +%s)"
+            # Restzeit nach Bytes (Issue #18), Rueckfall Chunks: w2u_eta_pick.
             case "$_HbPhase" in
                 parallel)
                     _HbTotal="$(sed -n 's/^chunks_total=//p' "$_StatusFile" 2>/dev/null | tail -n 1)"
-                    w2u_eta_sample "parallel|$_HbTotal" "$(date +%s)" "${_Done:-0}"
+                    w2u_eta_pick parallel "$_HbNow" "${_Done:-0}" "$_TmpDir/chunks.bytes" \
+                        "$_TmpDir/results" "$_TmpDir/du.samples" "$_HbTotal"
                     ;;
                 neu-zuerst)
                     _HbTotal="$(sed -n 's/^new_chunks=//p' "$_StatusFile" 2>/dev/null | tail -n 1)"
-                    w2u_eta_sample "neu-zuerst|$_HbTotal" "$(date +%s)" "${_NewDone:-0}"
+                    w2u_eta_pick neu-zuerst "$_HbNow" "${_NewDone:-0}" "$_TmpDir/newchunks.bytes" \
+                        "$_TmpDir/results.newfirst" "$_TmpDir/du.samples" "$_HbTotal"
+                    ;;
+                *)
+                    _Eta=""
+                    _EtaBasis=""
+                    _BytesOpen=""
+                    _RateKbs=""
                     ;;
             esac
-            w2u_status "chunks_done=${_Done:-0}" "new_done=${_NewDone:-0}" \
-                "eta=$_Eta" "eta_at=$(date +%s)"
-            # du getrennt und danach: auf Millionen Dateien dauert es Minuten,
-            # und Zaehler und Restzeit sollen nicht darauf warten.
-            if [ $((_Tick % 10)) -eq 0 ]; then
-                w2u_status "kb_dst=$(w2u_dst_kb)"
+            # kb_dst kommt aus dem du-Takt (w2u_du_start), nicht mehr aus einem
+            # du hier: das blockierte auf Millionen Dateien jeden 10. Takt
+            # minutenlang. Nur ein NEUES Sample wird uebernommen.
+            _HbDuT=""
+            _HbDuKb=""
+            if [ -s "$_TmpDir/du.samples" ]; then
+                _HbLine="$(tail -n 1 "$_TmpDir/du.samples" 2>/dev/null)"
+                read -r _HbDuT _HbDuKb _HbRest <<< "$_HbLine"
             fi
+            case "$_HbDuT$_HbDuKb" in
+                ''|*[!0-9]*)
+                    _HbDuT=""
+                    ;;
+            esac
+            # Nur in die Phase schreiben, fuer die gerechnet wurde: setzt der
+            # Hauptprozess inzwischen phase=parallel (und leert bytes_open),
+            # brachte dieser Takt sonst die Werte des Vorlaufs zurueck ("100%",
+            # Review #18). Geprueft unter der Sperre von w2u_status.
+            _StatusOnlyPhase="$_HbPhase"
+            if [ -n "$_HbDuT" ] && [ "$_HbDuT" != "$_HbLastDuT" ]; then
+                if w2u_status "chunks_done=${_Done:-0}" "new_done=${_NewDone:-0}" \
+                    "eta=$_Eta" "eta_at=$_HbNow" "eta_basis=$_EtaBasis" \
+                    "bytes_open=$_BytesOpen" "rate_kbs=$_RateKbs" \
+                    "kb_dst=$_HbDuKb" "kb_dst_at=$_HbDuT"; then
+                    _HbLastDuT="$_HbDuT"
+                fi
+            else
+                w2u_status "chunks_done=${_Done:-0}" "new_done=${_NewDone:-0}" \
+                    "eta=$_Eta" "eta_at=$_HbNow" "eta_basis=$_EtaBasis" \
+                    "bytes_open=$_BytesOpen" "rate_kbs=$_RateKbs"
+            fi
+            _StatusOnlyPhase=""
         done
     ) &
     _HbPid=$!
@@ -879,7 +1356,9 @@ w2u_chunk() {
 #  2. nach Bytes gepackt: Chunks bis T Bytes und _ByteChunkLines Eintraege,
 #     groesste zuerst (sie starten frueh, statt den Schluss zu bilden). Die
 #     ersten Chunks dienen der Auto-Messung und sind deshalb mittelgross statt
-#     die groessten - eine Messrunde auf den groessten dauerte sonst ewig.
+#     die groessten - eine Messrunde auf den groessten dauerte sonst ewig - und
+#     hoechstens _ProbeChunkMax gross (Issue #18, siehe unten).
+# Dazu die Bytetabelle $_TmpDir/chunks.bytes fuer die Restzeit nach Bytes.
 # Abdeckung: --files-from mit einem Ordner holt ihn rekursiv; ein Ordner,
 # ersetzt durch ALLE seine Kinder (auch leere Unterordner), deckt dasselbe ab.
 # Was das Listing nicht kennt (seither entstanden), bleibt im ungeteilten
@@ -888,6 +1367,10 @@ w2u_chunk() {
 # rc 1 = kein brauchbares Listing: der Aufrufer nimmt w2u_chunk.
 w2u_chunk_bytes() {
     local _WorkFile="$1" _Listing="$2" _ChunkDir="$3" _ListOut="$4" _Sized="$_TmpDir/sized.pkg" _Rc=0 _Info
+    local _BytesOut="$_TmpDir/chunks.bytes" _KOut="$_TmpDir/probechunks.n" _ProbeN=0 _P _K=""
+    # Bytetabelle fuer die Restzeit (Issue #18): auf JEDEM rc-1-Pfad weg, sonst
+    # fuehrte eine alte oder halbe Tabelle die Zeilen-Zerlegung in die Irre.
+    rm -f "$_BytesOut" "$_KOut"
     [ -s "$_Listing" ] || return 1
     _Info="$(awk -v _WorkF="$_WorkFile" -v _Fac="$_ByteChunkFactor" -v _PMax="$_PMax" \
                  -v _Min="$_ByteChunkMin" -v _Out="$_Sized" '
@@ -950,36 +1433,106 @@ w2u_chunk_bytes() {
         return 1
     fi
     rm -f "$_ChunkDir"/chunk.*
-    # Groesste zuerst; die ersten 2*(2+4+8) Chunks (die Messrunden) mittelgross.
+    # Zahl der Messchunks: 2*P je Messrunde, P = 2, 4, 8 bis _PMax (w2u_autotune
+    # nimmt je Runde "head -n 2P" der Restliste). _PMax 8 -> 28, 4 -> 12, 1 -> 0.
+    for _P in 2 4 8; do
+        if [ "$_P" -le "$_PMax" ]; then
+            _ProbeN=$((_ProbeN + 2 * _P))
+        fi
+    done
+    # Groesste zuerst. Die Messrunden laufen auf den ersten _ProbeN Chunks:
+    # - Zielgroesse T <= _ProbeChunkMax: wie bisher _ProbeN Chunks aus der Mitte.
+    # - T > _ProbeChunkMax (Issue #18: auf 18-GB-Chunks dauerte die Messung
+    #   Stunden): eigene Messchunks aus Paketen mit 0 < Groesse <= _ProbeChunkMax,
+    #   ab dem Byte-Median dieses Pools (nach Bytegewicht mittelgross - nicht nur
+    #   grosse Dateien, nicht nur Kleinstdateien), nie groesser als
+    #   _ProbeChunkMax. Danach der Rest wie bisher. 0-Byte-Pakete (leere Ordner,
+    #   Symlinks, unbekannte) gehoeren nicht in den Pool - sie gaeben Messchunks
+    #   ohne Messwert. Einzelne Dateien > _ProbeChunkMax bleiben ganze Pakete.
+    # Je Chunk eine Zeile "chunkname<TAB>bytes" nach _BytesOut (Restzeit).
     sort -t "$(printf '\t')" -k1,1nr "$_Sized" | awk -F '\t' -v _T="${_Info#* }" -v _Max="$_ByteChunkLines" \
-        -v _Dir="$_ChunkDir" -v _Pre="${_SrcPrefix:+$_SrcPrefix/}" -v _Probe=28 '
+        -v _Dir="$_ChunkDir" -v _Pre="${_SrcPrefix:+$_SrcPrefix/}" -v _Probe="$_ProbeN" \
+        -v _Cap="$_ProbeChunkMax" -v _BytesOut="$_BytesOut" -v _KOut="$_KOut" '
         function close_chunk() { if (cn > 0) { nC++; lines[nC] = buf; bytes[nC] = cb }; buf = ""; cn = 0; cb = 0 }
+        function add(i) { buf = buf _Pre nm[i] "\n"; cn++; cb += sz[i] }
         {
+            np++
+            sz[np] = $1 + 0
             p = $0; sub(/^[^\t]*\t/, "", p)
-            buf = buf _Pre p "\n"; cn++; cb += $1
-            if (cb >= _T || cn >= _Max) close_chunk()
+            nm[np] = p
         }
         END {
-            close_chunk()
-            # Reihenfolge: Messrunden aus der Mitte (nach Groesse sortiert ist
-            # 1..nC absteigend), dann der Rest absteigend.
-            k = 0
-            if (nC > 2 * _Probe) {
-                m = int(nC / 2) - int(_Probe / 2)
-                for (i = m; i < m + _Probe; i++) { ord[++k] = i; used[i] = 1 }
+            K = 0
+            if (_T + 0 > _Cap + 0 && _Probe > 0) {
+                pn = 0; psum = 0
+                for (i = 1; i <= np; i++) {
+                    if (sz[i] > 0 && sz[i] <= _Cap + 0) { pool[++pn] = i; psum += sz[i] }
+                }
+                if (pn > 0) {
+                    # Start beim Byte-Median: erste Stelle, an der die kumulierte
+                    # Poolsumme (von gross nach klein) die Haelfte erreicht.
+                    st = pn; c = 0
+                    for (i = 1; i <= pn; i++) {
+                        c += sz[pool[i]]
+                        if (c * 2 >= psum) { st = i; break }
+                    }
+                    # ab Start nach hinten, dann vom Poolanfang bis vor Start
+                    for (q = 0; q < pn; q++) {
+                        i = pool[((st - 1 + q) % pn) + 1]
+                        if (cn > 0 && (cb + sz[i] > _Cap + 0 || cn >= _Max)) {
+                            close_chunk()
+                            K++
+                            if (K >= _Probe) break
+                        }
+                        add(i)
+                        used[i] = 1
+                    }
+                    if (cn > 0) { close_chunk(); K++ }
+                }
             }
-            for (i = 1; i <= nC; i++) if (!(i in used)) ord[++k] = i
+            for (i = 1; i <= np; i++) {
+                if (i in used) continue
+                add(i)
+                if (cb >= _T || cn >= _Max) close_chunk()
+            }
+            close_chunk()
+            # Reihenfolge: mit eigenen Messchunks diese zuerst, dann der Rest
+            # absteigend. Sonst wie bisher: Messrunden aus der Mitte (nach
+            # Groesse sortiert ist 1..nC absteigend), dann der Rest absteigend.
+            k = 0
+            if (K == 0 && nC > 2 * _Probe) {
+                m = int(nC / 2) - int(_Probe / 2)
+                for (i = m; i < m + _Probe; i++) { ord[++k] = i; usedC[i] = 1 }
+            }
+            for (i = 1; i <= nC; i++) if (!(i in usedC)) ord[++k] = i
             for (j = 1; j <= k; j++) {
-                f = sprintf("%s/chunk.b%06d", _Dir, j)
+                b = sprintf("chunk.b%06d", j)
+                f = _Dir "/" b
                 printf "%s", lines[ord[j]] > f
                 close(f)
+                printf "%s\t%.0f\n", b, bytes[ord[j]] > _BytesOut
                 print f
             }
+            close(_BytesOut)
+            if (_T + 0 > _Cap + 0) print K > _KOut
         }
-    ' > "$_ListOut" || return 1
-    [ -s "$_ListOut" ] || return 1
+    ' > "$_ListOut" || _Rc=$?
+    if [ "$_Rc" -ne 0 ] || [ ! -s "$_ListOut" ]; then
+        rm -f "$_BytesOut" "$_KOut"
+        return 1
+    fi
     _ChunkListFile="$_ListOut"
-    w2u_log "Zerlegung nach Bytes: $(grep -c . "$_Sized") Pakete, $(grep -c . "$_ListOut") Chunks zu etwa $(( ${_Info#* } / 1048576 )) MB (gesamt $(( ${_Info% *} / 1048576 )) MB)"
+    if [ -s "$_KOut" ]; then
+        _K="$(cat "$_KOut")"
+    fi
+    if [ -n "$_K" ]; then
+        w2u_log "Zerlegung nach Bytes: $(grep -c . "$_Sized") Pakete, $(grep -c . "$_ListOut") Chunks zu etwa $(( ${_Info#* } / 1048576 )) MB (gesamt $(( ${_Info% *} / 1048576 )) MB), davon $_K Messchunks zu hoechstens $(( _ProbeChunkMax / 1048576 )) MB"
+        if [ "$_K" -lt "$_ProbeN" ]; then
+            w2u_log "nur $_K Messchunks <= $(( _ProbeChunkMax / 1048576 )) MB - spaetere Messrunden laufen auf normalen Chunks"
+        fi
+    else
+        w2u_log "Zerlegung nach Bytes: $(grep -c . "$_Sized") Pakete, $(grep -c . "$_ListOut") Chunks zu etwa $(( ${_Info#* } / 1048576 )) MB (gesamt $(( ${_Info% *} / 1048576 )) MB)"
+    fi
     return 0
 }
 
@@ -2878,22 +3431,76 @@ w2u_cutoff_date() {
 # trennern), Datum JJJJ/MM/TT, Uhrzeit, Name - der Name ist der REST der Zeile
 # und darf Leerzeichen enthalten. Der Datumsvergleich ist ein Stringvergleich:
 # JJJJ/MM/TT sortiert lexikalisch wie zeitlich.
+# Optional GROESSENDATEI (Issue #18): zu JEDER ausgegebenen Zeile dort die
+# Groesse in Bytes, gleiche Reihenfolge - derselbe Filter, keine zweite Kopie
+# der Bedingung. Die Datei legt der Aufrufer an (sie bleibt bei 0 Treffern leer).
 w2u_parse_newfiles() {
-    awk -v _Cut="$1" '
+    awk -v _Cut="$1" -v _SzF="${2:-}" '
         substr($1, 1, 1) != "-" { next }
         $3 < _Cut { next }
         {
             _L = $0
             sub(/^[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ /, "", _L)
-            if (_L != "") print _L
+            if (_L != "") {
+                print _L
+                if (_SzF != "") {
+                    _V = $2
+                    gsub(/[^0-9]/, "", _V)
+                    printf "%.0f\n", _V + 0 > _SzF
+                }
+            }
         }
     '
 }
 
+# w2u_chunk_sizes LISTE GROESSEN AUSGABE (Issue #18): Bytetabelle der
+# neu-zuerst-Chunks. w2u_chunk zerlegt per "split -l" in zusammenhaengende
+# Scheiben in Listenreihenfolge - fuer jede Chunkdatei also: Zeilen zaehlen (n),
+# die naechsten n Groessen summieren, "chunkname<TAB>summe" schreiben. stdout:
+# die Gesamtsumme. Passt die Zeilenzahl nicht zur Zahl der Groessen: AUSGABE
+# geloescht, rc 1 (der Herzschlag nimmt dann die Chunk-Restzeit). Kein
+# Assoziativ-Array ueber alle Namen: bei Millionen Dateien waere das RAM.
+w2u_chunk_sizes() {
+    local _List="$1" _Sizes="$2" _Out="$3" _Sum _Rc=0
+    rm -f "$_Out" "$_Out.tmp"
+    _Sum="$(awk -v _SzF="$_Sizes" -v _OutF="$_Out.tmp" '
+        $0 == "" { next }
+        {
+            f = $0
+            s = 0
+            while ((getline _L < f) > 0) {
+                if ((getline _Z < _SzF) <= 0) { bad = 1; exit }
+                s += _Z
+            }
+            close(f)
+            b = f
+            sub(/^.*\//, "", b)
+            printf "%s\t%.0f\n", b, s > _OutF
+            tot += s
+        }
+        END {
+            if (bad) exit 1
+            if ((getline _Z < _SzF) > 0) exit 1
+            close(_OutF)
+            printf "%.0f\n", tot
+        }
+    ' "$_List")" || _Rc=$?
+    if [ "$_Rc" -ne 0 ] || [ ! -s "$_Out.tmp" ]; then
+        rm -f "$_Out" "$_Out.tmp"
+        return 1
+    fi
+    mv -f "$_Out.tmp" "$_Out" || return 1
+    printf '%s\n' "$_Sum"
+    return 0
+}
+
 w2u_newfirst() {
-    local _Cut _Rc=0 _Cnt _SaveRes="$_ResultFile" _Jobs=4 _Args
+    local _Cut _Rc=0 _Cnt _SaveRes="$_ResultFile" _Jobs=4 _Args _Bytes
     _Cut="$(w2u_cutoff_date "$_NewDays")"
-    w2u_status "phase=neu-zuerst"
+    # bytes_total bei JEDEM Phasenwechsel neu setzen (Issue #18), sonst sickert
+    # ein alter Wert in die naechste Phase.
+    w2u_status "phase=neu-zuerst" "bytes_total=" "bytes_open=" "eta=" "eta_basis=" "rate_kbs="
+    rm -f "$_TmpDir/newchunks.bytes"
     w2u_log "neue Dateien zuerst: alles ab $_Cut (letzte $_NewDays Tage) - liste die Quelle"
     _Args=( -r --list-only "--timeout=$_RsyncTimeout" )
     [ -n "$_XProto" ] && _Args=( "${_Args[@]}" "$_XProto" )
@@ -2903,7 +3510,8 @@ w2u_newfirst() {
         w2u_warn "neue Dateien zuerst: Listing der Quelle scheiterte (rc $_Rc) - Vorlauf entfaellt, die normale Phase holt alles"
         return 0
     fi
-    w2u_parse_newfiles "$_Cut" < "$_TmpDir/newfirst.listing" > "$_TmpDir/newfirst.work"
+    : > "$_TmpDir/newfirst.sizes"
+    w2u_parse_newfiles "$_Cut" "$_TmpDir/newfirst.sizes" < "$_TmpDir/newfirst.listing" > "$_TmpDir/newfirst.work"
     _Cnt="$(grep -c . "$_TmpDir/newfirst.work" || true)"
     w2u_status "new_total=${_Cnt:-0}"
     if [ "${_Cnt:-0}" -eq 0 ]; then
@@ -2917,7 +3525,12 @@ w2u_newfirst() {
     fi
     mkdir -p "$_TmpDir/newchunks"
     w2u_chunk "$_TmpDir/newfirst.par" "$_TmpDir/newchunks" "$_PMax" "$_TmpDir/newchunks.list"
-    w2u_status "new_chunks=$(grep -c . "$_TmpDir/newchunks.list" || true)" "new_done=0"
+    # Bytes je Chunk fuer die Restzeit; ohne sie gilt die Chunk-Restzeit.
+    _Bytes="$(w2u_chunk_sizes "$_TmpDir/newchunks.list" "$_TmpDir/newfirst.sizes" "$_TmpDir/newchunks.bytes")" || _Bytes=""
+    if [ -z "$_Bytes" ]; then
+        w2u_warn "neue Dateien zuerst: Groessen passen nicht zu den Chunks - Restzeit nur grob nach Chunks"
+    fi
+    w2u_status "new_chunks=$(grep -c . "$_TmpDir/newchunks.list" || true)" "new_done=0" "bytes_total=$_Bytes"
     if [ "$_JobCnt" -gt 0 ]; then
         _Jobs="$_JobCnt"
     fi
@@ -3629,9 +4242,11 @@ w2u_verify_step() {
 # werden konnte, ist kein PASS. Gedruckt wurde er trotzdem - tee schreibt nach
 # stdout weiter, auch wenn die Datei scheitert.
 w2u_report_step() {
-    local _Rc=0 _Rep=""
-    # Herzschlag beenden, BEVOR das Urteil geschrieben wird: er liest und
-    # ersetzt die Statusdatei ebenfalls und koennte result= ueberschreiben.
+    local _Rc=0 _Rep="" _Kb
+    # du-Takt und Herzschlag beenden, BEVOR das Urteil geschrieben wird: der
+    # Herzschlag liest und ersetzt die Statusdatei ebenfalls und koennte
+    # result= ueberschreiben; der du-Takt mass sonst neben dem du unten.
+    w2u_du_stop
     if [ -n "$_HbPid" ]; then
         kill "$_HbPid" 2>/dev/null || true
         wait "$_HbPid" 2>/dev/null || true
@@ -3648,10 +4263,11 @@ w2u_report_step() {
     fi
     # Das Urteil fuer die TUI. Bewusst aus dem rc von w2u_report, nicht aus
     # dem Text: rc 0 ist dort PASS, alles andere FAIL.
+    _Kb="$(w2u_dst_kb_app)"
     if [ "$_Rc" -eq 0 ]; then
-        w2u_status "phase=done" "result=PASS" "report=$_Rep" "kb_dst=$(w2u_dst_kb)"
+        w2u_status "phase=done" "result=PASS" "report=$_Rep" "kb_dst=$_Kb"
     else
-        w2u_status "phase=done" "result=FAIL" "report=$_Rep" "kb_dst=$(w2u_dst_kb)"
+        w2u_status "phase=done" "result=FAIL" "report=$_Rep" "kb_dst=$_Kb"
     fi
     return "$_Rc"
 }
@@ -3678,6 +4294,9 @@ w2u_report_step() {
 # zurueck, und die Meldung verspraeche Logs, die es nicht gibt.
 w2u_cleanup() {
     local _Rc=$? _LogEmpty=0
+    # du-Takt zuerst: kein du darf den Lauf ueberleben (Waise, Memory
+    # "Waisen nach kill -9").
+    w2u_du_stop
     if [ -n "$_HbPid" ]; then
         kill "$_HbPid" 2>/dev/null || true
         wait "$_HbPid" 2>/dev/null || true
@@ -3745,7 +4364,7 @@ main() {
         w2u_usage
         exit 2
     fi
-    local _Rc=0 _Cnt=0
+    local _Rc=0 _Cnt=0 _BytesTotal=""
     _StartTs="$(date +%s)"
     _Parsing=1
     w2u_parse_args "$@"
@@ -3759,7 +4378,7 @@ main() {
         _StatusReady=1
         w2u_status "phase=preflight" "pid=$$" "started=$(date +%s)" "src=$_SrcUrl" "dst=$_DstRoot" \
             "result=" "message=" "report=" "chunks_total=0" "chunks_done=0" "kb_dst=" "parallel=" \
-            "eta=" "eta_at="
+            "eta=" "eta_at=" "eta_basis=" "bytes_total=" "bytes_open=" "rate_kbs=" "kb_dst_at="
     fi
 
     # $_TmpDir kommt aus mktemp -d und liegt damit auf einem LOKALEN
@@ -3777,6 +4396,7 @@ main() {
     # Schon vor dem Preflight: auf Millionen Dateien dauern Reparatur der
     # Rechte, Sperre und Aufraeumen Minuten - die TUI soll sehen, dass er lebt.
     w2u_heartbeat_start
+    w2u_du_start
     w2u_preflight
 
     _ResultFile="$_TmpDir/results"
@@ -3840,10 +4460,20 @@ main() {
             w2u_newfirst
         fi
         mkdir -p "$_TmpDir/chunks"
+        rm -f "$_TmpDir/chunks.bytes"
         if ! w2u_chunk_bytes "$_TmpDir/work" "$_TmpDir/newfirst.listing" "$_TmpDir/chunks" "$_TmpDir/chunks.list"; then
+            rm -f "$_TmpDir/chunks.bytes"
             w2u_chunk "$_TmpDir/work.par" "$_TmpDir/chunks" "$_PMax" "$_TmpDir/chunks.list"
         fi
-        w2u_status "phase=parallel" "chunks_total=$(grep -c . "$_TmpDir/chunks.list" || true)" "chunks_done=0"
+        # Gesamtbytes der Phase fuer die TUI (Issue #18); leer = unbekannt.
+        _BytesTotal=""
+        if [ -s "$_TmpDir/chunks.bytes" ]; then
+            _BytesTotal="$(awk -F '\t' '{ s += $2 } END { printf "%.0f", s }' "$_TmpDir/chunks.bytes")" || _BytesTotal=""
+        fi
+        # Restzeit-Felder des Vorlaufs leeren: ein bytes_open=0 von dort zeigte
+        # sonst bis zum naechsten Herzschlag "100%".
+        w2u_status "phase=parallel" "chunks_total=$(grep -c . "$_TmpDir/chunks.list" || true)" "chunks_done=0" \
+            "bytes_total=$_BytesTotal" "bytes_open=" "eta=" "eta_basis=" "rate_kbs="
         w2u_log "parallele Phase: $_ParSrc/ -> $_ParDst/ (Praefix '${_SrcPrefix:-<keiner>}')"
         # Zwei Messpunkte um die ganze Phase. Sie kosten je ein "du -sk" (dieselbe
         # Funktion, die die Auto-Messung ohnehin benutzt) und sind die Grundlage
@@ -3854,7 +4484,9 @@ main() {
         _ParKbBefore="$(w2u_dst_kb)"
         w2u_run_all "$_TmpDir/chunks.list"
         _ParKbAfter="$(w2u_dst_kb)"
-        w2u_status "chunks_done=$(grep -c . "$_ResultFile" || true)" "kb_dst=$_ParKbAfter"
+        # Ohne kb_dst: _ParKbAfter sind Bloecke fuer den Bericht, kb_dst ist
+        # scheinbare Groesse aus dem du-Takt (Issue #18).
+        w2u_status "chunks_done=$(grep -c . "$_ResultFile" || true)"
         w2u_stage_out
     else
         # Einstroemig: kein Zerlegen, keine Chunks, keine Buchfuehrung - der
@@ -3868,7 +4500,9 @@ main() {
         w2u_log "einstroemige Uebertragung (keine Zerlegung, keine Chunk-Buchfuehrung) - der Vergleichslauf urteilt"
     fi
 
-    w2u_status "phase=sweep"
+    # Restzeit-Felder der Chunk-Phasen leeren (Issue #18): Sweep und Verify
+    # haben keine, und ein stehengebliebenes bytes_open zeigte sonst Prozent.
+    w2u_status "phase=sweep" "bytes_open=" "eta_basis=" "rate_kbs="
     w2u_log "Sweep-Pass"
     _Rc=0
     w2u_sweep >> "$_LogDir/sweep.log" 2>&1 || _Rc=$?
