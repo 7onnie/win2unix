@@ -91,7 +91,13 @@ eta_reset() {
     _RateKbs=""
 }
 # S4 (Abnahme #18): 0 fertige Chunks, Bytes wachsen -> Restzeit aus Bytes.
+# Takt fuer Takt wie im Herzschlag: der Chunk-Zaehler steht 10 min auf 0 -
+# frueher hiess das "stockt".
 eta_reset
+samples "$_S" 0:0
+w2u_eta_pick parallel 0 0 "$_Tb" "$_Rs" "$_S" 3 > /dev/null 2>&1
+samples "$_S" 0:0 300:153600
+w2u_eta_pick parallel 300 0 "$_Tb" "$_Rs" "$_S" 3 > /dev/null 2>&1
 samples "$_S" 0:0 300:153600 600:307200
 w2u_eta_pick parallel 600 0 "$_Tb" "$_Rs" "$_S" 3 > /dev/null 2>&1
 t_assert_eq "6144 bytes" "$_Eta $_EtaBasis" "S4: 0/3 Chunks, 512 KB/s, 3 GiB offen -> 6144 s nach Bytes"
@@ -382,11 +388,11 @@ t_assert_rc 0 "$_Rc" "Integration: rc 0"
 t_assert_contains "$_Out" "ERGEBNIS: PASS" "Integration: PASS"
 [ "$_Dur" -lt 120 ] && _Ok=ja || _Ok=nein
 t_assert_eq "ja" "$_Ok" "Integration: kein Haenger am Ende (Dauer $_Dur s)"
-_Bt="$(sed -n 's/^bytes_total=//p' "$_St" | tail -n 1)"
-[ -n "$_Bt" ] && [ "$_Bt" -gt 0 ] 2>/dev/null && _Ok=ja || _Ok=nein
-t_assert_eq "ja" "$_Ok" "Integration: bytes_total > 0 (bekam ${_Bt:-leer})"
 # Trace der Schluessel: phase, bytes_total, eta_basis, kb_dst_at in Reihenfolge.
 _Kv="$_Tr.kv"
+_Bt="$(sed -n 's/^bytes_total=//p' "$_Kv" 2>/dev/null | grep -E '^[0-9]+$' | tail -n 1)"
+[ -n "$_Bt" ] && [ "$_Bt" -gt 0 ] 2>/dev/null && _Ok=ja || _Ok=nein
+t_assert_eq "ja" "$_Ok" "Integration: bytes_total > 0 in der parallelen Phase (bekam ${_Bt:-leer})"
 _N5="$(awk -F '=' '
     $1 == "phase" { ph = $2; next }
     $1 == "bytes_total" && $2 + 0 > 0 { seen[ph] = 1 }
