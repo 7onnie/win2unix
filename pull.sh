@@ -2164,6 +2164,147 @@ w2u_sweep() {
     "$_RsyncBin" "${_Args[@]}" "$_SrcUrl/" "$_DstRoot/"
 }
 
+# --- #22: Zeitstempel ausserhalb des Ziel-Dateisystems ----------------------
+# Windows-Quellen enthalten mtimes (1899, 1900, 7600), die ext4 nicht
+# speichert; das Ziel klemmt sie auf die Bereichsgrenze, und jeder Verify sah
+# danach ">f..t......" und endete mit FAIL. Entschuldigt wird NUR, wenn ALLE
+# vier Bedingungen zugleich gelten (fail-closed, jede einzelne ist ein Test):
+#   1. der Befund ist ein reiner Zeitstempel-Befund (">f..t" - keine Groesse),
+#   2. die Ziel-mtime liegt EXAKT auf einer Klemmgrenze,
+#   3. der Quellwert liegt auf der Seite JENSEITS dieser Grenze (ausserhalb
+#      des darstellbaren Bereichs) - eine Datei, die zufaellig die Grenzzeit
+#      traegt oder im Bereich abweicht, bleibt ein Befund,
+#   4. ein Pruefsummenvergleich ueber genau diese Dateien findet keinen
+#      inhaltlichen Unterschied.
+# Jede entschuldigte Datei wird als eigene, gezaehlte Warnung berichtet.
+_ClampMin=-2147483648         # ext4-Minimum (1901/12/13 20:45:52 UTC)
+_ClampMax=15032385535         # ext4-Maximum (2446/05/10 22:38:55 UTC)
+_ClampMinNum=19011213204552   # dieselben Grenzen als Ziffernfolge JJJJMMTThhmmss
+_ClampMaxNum=24460510223855
+
+# Pfad der Ausnahmenliste (Quelle der Warnung im Bericht).
+w2u_clamp_path() {
+    printf '%s/verify-ausnahmen.log' "${_LogDir:-${_TmpDir:-${TMPDIR:-/tmp}}}"
+}
+
+# mtime einer Datei in Epochensekunden (GNU stat, sonst BSD), leer bei Fehler.
+w2u_mtime_epoch() {
+    local _M
+    _M="$(stat -c %Y "$1" 2>/dev/null)" || _M=""
+    case "$_M" in
+        ''|*[!0-9-]*) _M="$(stat -f %m "$1" 2>/dev/null)" || _M="" ;;
+    esac
+    case "$_M" in
+        ''|*[!0-9-]*) _M="" ;;
+    esac
+    printf '%s' "$_M"
+}
+
+w2u_epoch_fmt() {
+    date -u -d "@$1" '+%Y/%m/%d %H:%M:%S' 2>/dev/null \
+        || date -u -r "$1" '+%Y/%m/%d %H:%M:%S' 2>/dev/null \
+        || printf '%s' "$1"
+}
+
+# Quell-mtime einer Datei ("JJJJ/MM/TT hh:mm:ss") per --list-only, leer wenn
+# nicht genau eine Zeile in erwarteter Form kommt.
+w2u_src_mtime() {
+    local _Args _Out _N _D
+    _Args=( --list-only "--timeout=$_RsyncTimeout" )
+    [ -n "$_XProto" ] && _Args=( "${_Args[@]}" "$_XProto" )
+    _Out="$("$_RsyncBin" "${_Args[@]}" "$_SrcUrl/$1" 2>/dev/null </dev/null)" || return 0
+    _N="$(printf '%s\n' "$_Out" | awk 'END { print NR }')"
+    [ "$_N" = "1" ] || return 0
+    _D="$(printf '%s\n' "$_Out" | awk '{ print $3 " " $4 }')"
+    case "$_D" in
+        [0-9][0-9][0-9][0-9]/[0-9][0-9]/[0-9][0-9]\ [0-9][0-9]:[0-9][0-9]:[0-9][0-9])
+            printf '%s' "$_D" ;;
+    esac
+    return 0
+}
+
+# Liest die Befunde aus $1. Gibt auf STDOUT aus, was NICHT entschuldigt ist
+# (unveraendert), schreibt Entschuldigtes in die Ausnahmenliste.
+# rc 0 = nichts mehr uebrig (alles entschuldigt), rc 1 = es bleiben Befunde.
+w2u_verify_clamp() {
+    local _In="$1" _L _P _Dst _Src _SrcNum _Ok _Un=0 _Expl _FF _Cn _Out _Bad=0 _Ex=0
+    _Expl="$(mktemp "${_TmpDir:-${TMPDIR:-/tmp}}/w2u.clampx.XXXXXXXX" 2>/dev/null)" || _Expl=""
+    _FF="$(mktemp "${_TmpDir:-${TMPDIR:-/tmp}}/w2u.clampf.XXXXXXXX" 2>/dev/null)" || _FF=""
+    if [ -z "$_Expl" ] || [ -z "$_FF" ]; then
+        rm -f "$_Expl" "$_FF"
+        cat "$_In"
+        return 1
+    fi
+    while IFS= read -r _L; do
+        _Ok=0
+        case "$_L" in
+            '>f..t'*)
+                _P="${_L#* }"
+                case "$_P" in
+                    ''|*'	'*|/*|../*|*/../*) : ;;
+                    *)
+                        _Dst="$(w2u_mtime_epoch "$_DstRoot/$_P")"
+                        _Src="$(w2u_src_mtime "$_P")"
+                        if [ -n "$_Dst" ] && [ -n "$_Src" ]; then
+                            _SrcNum="${_Src//[!0-9]/}"
+                            if [ "$_Dst" = "$_ClampMin" ] && [ "$_SrcNum" -lt "$_ClampMinNum" ]; then
+                                _Ok=1
+                            elif [ "$_Dst" = "$_ClampMax" ] && [ "$_SrcNum" -gt "$_ClampMaxNum" ]; then
+                                _Ok=1
+                            fi
+                        fi
+                        ;;
+                esac
+                ;;
+        esac
+        if [ "$_Ok" = "1" ]; then
+            printf '%s\t%s\t%s\t%s\n' "$_L" "$_P" "$_Src" "$_Dst" >> "$_Expl"
+            printf '%s\n' "$_P" >> "$_FF"
+            _Ex=$((_Ex + 1))
+        else
+            printf '%s\n' "$_L"
+            _Un=1
+        fi
+    done < "$_In"
+    if [ "$_Ex" -gt 0 ]; then
+        # Bedingung 4: Inhalt per Pruefsumme. Alles ausser reinen
+        # Zeitstempel-Zeilen (oder ein rc != 0) widerruft ALLE Ausnahmen.
+        local _Args
+        _Args=( -rlt -W -n -i -c "--timeout=$_RsyncTimeout" "--files-from=$_FF" )
+        [ -n "$_XProto" ] && _Args=( "${_Args[@]}" "$_XProto" )
+        _Cn=0
+        _Out="$("$_RsyncBin" "${_Args[@]}" "$_SrcUrl/" "$_DstRoot/" 2>&1 </dev/null)" || _Cn=$?
+        if [ "$_Cn" -ne 0 ]; then
+            _Bad=1
+        else
+            while IFS= read -r _L; do
+                case "$_L" in
+                    ''|'.f..t'*|'>f..t'*) : ;;
+                    *) _Bad=1 ;;
+                esac
+            done <<EOF
+$_Out
+EOF
+        fi
+        if [ "$_Bad" = "1" ]; then
+            printf 'VERIFY: Pruefsummenvergleich der Dateien mit Datum ausserhalb des Ziel-Dateisystems fand einen Unterschied oder lief nicht (rc %s) - keine Ausnahme\n' "$_Cn"
+            while IFS= read -r _L; do
+                printf '%s\n' "${_L%%	*}"
+            done < "$_Expl"
+            printf '%s\n' "$_Out"
+            _Un=1
+        else
+            local _C
+            _C="$(w2u_clamp_path)"
+            while IFS='	' read -r _L _P _Src _Dst; do
+                printf '%s\tQuelle=%s\tZiel=%s UTC (%s)\n' "$_P" "$_Src" "$(w2u_epoch_fmt "$_Dst")" "$_Dst" >> "$_C"
+            done < "$_Expl"
+        fi
+    fi
+    rm -f "$_Expl" "$_FF"
+    [ "$_Un" = "0" ]
+}
+
 # Struktur-Verify (Spec 5.7): ein Trockenlauf, dessen Erwartung LEERE Ausgabe
 # ist. Jede Zeile ist ein Befund, rc 1 heisst "nicht sauber".
 #
@@ -2224,6 +2365,8 @@ w2u_verify() {
     [ -n "$_XProto" ] && _Args=( "${_Args[@]}" "$_XProto" )
     [ "$_DoChecksum" = "1" ] && _Args=( "${_Args[@]}" -c )
     [ -n "$_ExcludeFrom" ] && _Args=( "${_Args[@]}" "--exclude-from=$_ExcludeFrom" )
+    # Ausnahmenliste eines frueheren Laufs weg: sie gilt nur fuer DIESEN Lauf.
+    rm -f "$(w2u_clamp_path)"
     "$_RsyncBin" "${_Args[@]}" "$_SrcUrl/" "$_DstRoot/" > "$_List" 2>&1 || _Rc=$?
     # Die Meldung auf STDOUT ist Verdrahtung, nicht Kosmetik: main() entscheidet
     # im Normalpfad an "[ -s verify.log ]", also an der AUSGABE, nicht am rc.
@@ -2231,11 +2374,31 @@ w2u_verify() {
     if [ "$_Rc" -ne 0 ]; then
         printf 'VERIFY NICHT MOEGLICH: der Vergleichslauf endete mit rc %s - eine leere Ausgabe ist hier KEIN Beweis fuer Gleichheit\n' "$_Rc"
     fi
-    grep -Ev '^\.d\.\.t[.]* \./$' "$_List" || _GrepRc=$?
-    rm -f "$_List"
-    if [ "$_Rc" -ne 0 ]; then
+    local _Rest
+    _Rest="$(mktemp "${_TmpDir:-${TMPDIR:-/tmp}}/w2u.verifyrest.XXXXXXXX" 2>/dev/null)" || _Rest=""
+    if [ -z "$_Rest" ]; then
+        rm -f "$_List"
+        printf 'VERIFY NICHT MOEGLICH: keine Arbeitsdatei fuer die Befunde anlegbar\n'
         return 1
     fi
+    grep -Ev '^\.d\.\.t[.]* \./$' "$_List" > "$_Rest" || _GrepRc=$?
+    rm -f "$_List"
+    if [ "$_Rc" -ne 0 ] || [ "$_GrepRc" -ge 2 ]; then
+        # Kein verlaesslicher Vergleich: nichts wird entschuldigt.
+        cat "$_Rest"
+        rm -f "$_Rest"
+        [ "$_Rc" -ne 0 ] && return 1
+        printf 'VERIFY NICHT MOEGLICH: die Ausgabe des Vergleichslaufs ist nicht lesbar (grep rc %s)\n' "$_GrepRc"
+        return 1
+    fi
+    if [ "$_GrepRc" -eq 0 ]; then
+        # Befunde: nur reine Zeitstempel-Befunde an der Klemmgrenze duerfen
+        # entschuldigt werden (#22); alles uebrige wird unveraendert gemeldet.
+        if w2u_verify_clamp "$_Rest"; then
+            _GrepRc=1
+        fi
+    fi
+    rm -f "$_Rest"
     case "$_GrepRc" in
         0)
             return 1
@@ -2501,6 +2664,7 @@ w2u_fmt_dur() {
 w2u_report() {
     local _Fail=0
     local _Lines=0 _Bad=0 _Retried=0 _Malformed=0 _Stats=""
+    local _ClampFile _ClampN _ClampL
     local _Chunks=0 _MissCnt=0 _DupCnt=0 _UnkCnt=0
     local _Missing="" _Dupes="" _Unknown="" _Recon=""
     local _ResultState="ok" _ListState="ok"
@@ -2961,6 +3125,18 @@ w2u_report() {
             ;;
         sauber)
             printf ' Verify          : Vergleichslauf ohne Befunde\n'
+            # #22: entschuldigte Klemm-Faelle als eigene, gezaehlte Warnung.
+            _ClampFile="$(w2u_clamp_path)"
+            if [ -s "$_ClampFile" ]; then
+                _ClampN="$(awk 'END { print NR }' "$_ClampFile")"
+                printf ' WARNUNG         : %s Datei(en) mit Datum ausserhalb des Ziel-Dateisystems (ext4-Bereich), vom Ziel geklemmt; Groesse und Inhalt per Pruefsumme gleich (%s)\n' "$_ClampN" "$_ClampFile"
+                head -n 20 "$_ClampFile" | while IFS= read -r _ClampL; do
+                    printf '   %s\n' "$_ClampL"
+                done
+                if [ "$_ClampN" -gt 20 ]; then
+                    printf '   ... und %s weitere (siehe Datei)\n' "$((_ClampN - 20))"
+                fi
+            fi
             ;;
         *)
             :
