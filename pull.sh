@@ -48,7 +48,7 @@
 #                main                           der Ablauf, und nur er
 # ---------------------------------------------------------------------------
 
-W2U_VERSION="0.4.1"
+W2U_VERSION="0.4.2"
 
 # ---------- Konfiguration (Zero-Touch: alles hier, keine Rueckfragen) ----------
 _JobCnt=0              # 0 = Auto-Messung (Spec 5.4)
@@ -102,6 +102,22 @@ _DoVerify=1
 _VerifyOnly=0
 _DryRun=0
 _DoChecksum=0
+# Issue #22: Klemmgrenzen von Linux-Dateisystemen (Sekunden seit 1970). Ein
+# Quelldatum ausserhalb des Ziel-Bereichs (1899, 7600) landet am Ziel GENAU auf
+# einer dieser Zahlen - der Verify meldet dann bei jedem Lauf ">f..t".
+#   -2147483648  Untergrenze ext4/ext3/XFS (1901-12-13 20:45:52 UTC), gemessen .104
+#   15032385535  Obergrenze ext4 mit 256-Byte-Inodes (2446-05-10 22:38:55 UTC), gemessen .104
+#    2147483647  Obergrenze ext4 mit 128-Byte-Inodes und XFS ohne bigtime (2038)
+# Belegt im Kernel (torvalds/linux, 2026-12): fs/ext4/ext4.h
+# EXT4_EXTRA_TIMESTAMP_MAX = (1<<34)-1+S32_MIN = 15032385535,
+# EXT4_NON_EXTRA_TIMESTAMP_MAX = S32_MAX, EXT4_TIMESTAMP_MIN = S32_MIN (gesetzt
+# als s_time_max/s_time_min in fs/ext4/super.c); fs/xfs/libxfs/xfs_format.h
+# XFS_LEGACY_TIME_MIN/MAX = S32_MIN/S32_MAX (fs/xfs/xfs_super.c ohne bigtime).
+# Bewusst NICHT: 0 (klemmt kein ext4/xfs/btrfs) und die bigtime-Obergrenze von
+# XFS (Angaben widerspruechlich). Ein fehlender Wert kostet ein falsches FAIL,
+# ein falscher nichts ohne die Pruefsumme - aber nur geprueftes steht hier.
+_KlemmGrenzen="-2147483648 15032385535 2147483647"
+_KlemmMax=1000         # mehr Kandidaten als das: kein Pruefsummenlauf, FAIL
 
 # ---------- Laufzeit-Zustand ----------
 _SrcUrl=""
@@ -193,6 +209,7 @@ _LogDirOwned=0        # 1 = das Logverzeichnis stammt aus unserem mktemp und
                       # angegebenes Verzeichnis gehoert dem Anwender und wird
                       # NIE angefasst - "rm -rf" auf einen fremden Pfad waere
                       # der einzige Weg, wie dieses Werkzeug Daten zerstoert.
+_VerifyExcN=0         # Issue #22: gepruefte Ausnahmen des letzten Verify
 _VerifyState=""       # "", "sauber" oder "befunde". Von main() nach dem
                       # Vergleichslauf gesetzt, vom Abschlussbericht gelesen
                       # Befunde im Verify muessen im BERICHT landen, nicht
@@ -2208,7 +2225,11 @@ w2u_sweep() {
 # fehlt. Das ist die gewollte Seite der Asymmetrie - ein Nachmittag Nachsehen
 # statt vernichteter Daten.
 w2u_verify() {
-    local _Args _List _Rc=0 _GrepRc=0
+    local _Args _List _Find _Rc=0 _GrepRc=0
+    # Issue #22: Ausnahmen gelten nur fuer DIESEN Lauf. Eine Liste aus einem
+    # frueheren Lauf neben einem FAIL waere eine falsche Spur.
+    _VerifyExcN=0
+    [ -n "$_LogDir" ] && rm -f "$_LogDir/verify-ausnahmen.log"
     # In $_TmpDir, nicht direkt in $TMPDIR: nur $_TmpDir raeumt w2u_cleanup weg.
     # Ein Ctrl-C mitten im Vergleichslauf liess diese Datei sonst liegen - und
     # sie ist genau dann GROSS, wenn etwas schiefging (ein gescheiterter
@@ -2216,7 +2237,10 @@ w2u_verify() {
     # Rueckfall auf $TMPDIR bleibt: gesourcte Aufrufer (Tests) haben kein
     # $_TmpDir, und ohne Arbeitsdatei gaebe es hier gar keinen Verify.
     _List="$(mktemp "${_TmpDir:-${TMPDIR:-/tmp}}/w2u.verify.XXXXXXXX" 2>/dev/null)" || _List=""
-    if [ -z "$_List" ]; then
+    _Find="$(mktemp "${_TmpDir:-${TMPDIR:-/tmp}}/w2u.verify.XXXXXXXX" 2>/dev/null)" || _Find=""
+    if [ -z "$_List" ] || [ -z "$_Find" ]; then
+        [ -n "$_List" ] && rm -f "$_List"
+        [ -n "$_Find" ] && rm -f "$_Find"
         printf 'VERIFY NICHT MOEGLICH: keine Arbeitsdatei fuer die Ausgabe des Vergleichslaufs anlegbar\n'
         return 1
     fi
@@ -2231,23 +2255,209 @@ w2u_verify() {
     if [ "$_Rc" -ne 0 ]; then
         printf 'VERIFY NICHT MOEGLICH: der Vergleichslauf endete mit rc %s - eine leere Ausgabe ist hier KEIN Beweis fuer Gleichheit\n' "$_Rc"
     fi
-    grep -Ev '^\.d\.\.t[.]* \./$' "$_List" || _GrepRc=$?
+    # Gefiltert in eine ZWEITE Datei statt direkt auf stdout: die Befunde
+    # werden erst gedruckt, wenn feststeht, dass sie keine gepruefte Ausnahme
+    # (Issue #22) sind. Weiterhin gestreamt, nie in einer Variablen.
+    grep -Ev '^\.d\.\.t[.]* \./$' "$_List" > "$_Find" || _GrepRc=$?
     rm -f "$_List"
     if [ "$_Rc" -ne 0 ]; then
+        cat "$_Find"
+        rm -f "$_Find"
         return 1
     fi
     case "$_GrepRc" in
         0)
+            # Befunde. Nur wenn JEDE Zeile eine gepruefte Ausnahme ist, ist
+            # der Verify sauber - eine einzige andere Zeile, und alles bleibt
+            # wie es war, inklusive der Kandidaten im Befund.
+            if w2u_verify_klemm "$_Find"; then
+                rm -f "$_Find"
+                return 0
+            fi
+            cat "$_Find"
+            rm -f "$_Find"
             return 1
             ;;
         1)
+            rm -f "$_Find"
             return 0
             ;;
         *)
+            cat "$_Find"
+            rm -f "$_Find"
             printf 'VERIFY NICHT MOEGLICH: die Ausgabe des Vergleichslaufs ist nicht lesbar (grep rc %s)\n' "$_GrepRc"
             return 1
             ;;
     esac
+}
+
+# mtime einer Datei in Sekunden seit 1970 (auch negativ), oder rc 1.
+# GNU-stat (Linux-Ziel) und BSD-stat (Mac, Tests) zur Laufzeit erkannt: "stat
+# -c" gibt es unter BSD nicht, dort greift "-f %m". Akzeptiert wird nur eine
+# Ganzzahl - "stat -f" unter GNU waere ein Dateisystem-stat mit anderer Ausgabe.
+w2u_mtime() {
+    local _M=""
+    _M="$(stat -c %Y -- "$1" 2>/dev/null)" || _M=""
+    case "$_M" in
+        ''|-|*[!0-9-]*|?*-*)
+            _M="$(stat -f %m -- "$1" 2>/dev/null)" || _M=""
+            ;;
+    esac
+    case "$_M" in
+        ''|-|*[!0-9-]*|?*-*)
+            return 1
+            ;;
+    esac
+    printf '%s\n' "$_M"
+}
+
+# rsync schreibt Pfade im Itemize-Format mit "\#ooo"-Escapes (z.B. Umlaute
+# unter LC_ALL=C). Ergebnis in $_Unesc. Ein Backslash, der KEIN solches Escape
+# ist, ist nicht sicher zurueckzuuebersetzen -> rc 1 (der Aufrufer bleibt bei
+# FAIL). Der x-Anhang schuetzt einen abschliessenden Zeilenumbruch vor der
+# Kommandosubstitution.
+w2u_unescape() {
+    local _T="$1" _Chk
+    case "$_T" in
+        *'\'*)
+            ;;
+        *)
+            _Unesc="$_T"
+            return 0
+            ;;
+    esac
+    _Chk="$(printf '%s' "$_T" | sed 's/\\#[0-7][0-7][0-7]//g')" || return 1
+    case "$_Chk" in
+        *'\'*)
+            return 1
+            ;;
+    esac
+    _T="${_T//\\#/\\0}"
+    _Unesc="$(printf '%b' "$_T"; printf x)" || return 1
+    _Unesc="${_Unesc%x}"
+    return 0
+}
+
+# Issue #22: Datum ausserhalb des Ziel-Dateisystems.
+#
+# Gemessen 2026-12-07 auf 10.2.16.104 (ext4): Quelldateien mit Datum 1899/1900
+# und 7600 landen am Ziel geklemmt auf -2147483648 bzw. 15032385535. Der Verify
+# meldet sie bei JEDEM Lauf als ">f..t" - nach drei Laeufen "aufgegeben",
+# obwohl nichts fehlt. Eine solche Zeile wird hier zur GEPRUEFTEN Ausnahme,
+# und nur unter allen drei Bedingungen:
+#   1. JEDE Befundzeile ist eine reine Zeitzeile einer regulaeren Datei
+#      ("[.>]f..t", Groesse und Inhalt unveraendert; ".f" heisst die Zeile,
+#      wenn der Hauptlauf schon mit -c lief). Eine einzige andere Zeile, und
+#      es gibt gar keine Ausnahme - der Lauf ist ohnehin FAIL.
+#   2. Die mtime der ZIELdatei liegt GENAU auf einer Klemmgrenze
+#      ($_KlemmGrenzen). Eine sonst falsche Zeit ist ein Befund.
+#   3. EIN Pruefsummenlauf (-c) ueber genau diese Dateien bestaetigt den
+#      Inhalt: rc 0, und seine Ausgabe besteht aus GENAU einer Zeile
+#      ".f..t" je Kandidat - nicht mehr, nicht weniger. Der fuehrende Punkt
+#      ist der Beweis ("nichts zu uebertragen, nur die Zeit"); ">fc.t" waere
+#      ein Inhaltsunterschied. Openrsync schreibt bei Inhaltsunterschied
+#      "<f..t" OHNE c und bei Gleichheit gar nichts - beides faellt hier
+#      durch, also FAIL statt falscher Ausnahme (nachgemessen).
+#      "Jeder Kandidat genau einmal" faengt zugleich die bekannte Falle von
+#      --files-from gegen einen Daemon-UNTERPFAD (0 Dateien, rc 0, siehe
+#      Kopf bei _SrcRoot): ein Kandidat, der nicht verglichen wurde, fehlt in
+#      der Ausgabe - FAIL, nie stilles PASS.
+# Das Ergebnis geht nach $_LogDir/verify-ausnahmen.log (Pfad, Ziel-mtime) und
+# in $_VerifyExcN; der Bericht nennt die Zahl. Gedruckt wird hier nur im
+# Fehlerfall ein Grund - w2u_verify druckt danach die Befunde unveraendert.
+w2u_verify_klemm() {
+    local _Find="$1" _Work _Rc=0
+    _Work="$(mktemp -d "${_TmpDir:-${TMPDIR:-/tmp}}/w2u.klemm.XXXXXXXX" 2>/dev/null)" || return 1
+    w2u_verify_klemm_in "$_Find" "$_Work" || _Rc=$?
+    rm -rf "$_Work"
+    return "$_Rc"
+}
+
+w2u_verify_klemm_in() {
+    local _Find="$1" _Work="$2" _GrepRc=0 _N _Line _P _Abs _M _G _Hit _Rc=0
+    local _Args
+    grep -vEq '^[.>]f\.\.t[.]* ' "$_Find" || _GrepRc=$?
+    # 1 = KEINE Zeile ausser reinen Zeitzeilen. 0 = es gibt andere, >1 = Fehler.
+    [ "$_GrepRc" -eq 1 ] || return 1
+    _N="$(grep -c . "$_Find")" || return 1
+    case "$_N" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$_N" -gt 0 ] || return 1
+    if [ "$_N" -gt "$_KlemmMax" ]; then
+        printf 'VERIFY: %s reine Zeitabweichungen - mehr als %s, keine Pruefung auf Klemmdatum\n' "$_N" "$_KlemmMax"
+        return 1
+    fi
+    : > "$_Work/cand" || return 1
+    : > "$_Work/list" || return 1
+    : > "$_Work/exc" || return 1
+    while IFS= read -r _Line; do
+        _P="${_Line#* }"
+        w2u_unescape "$_P" || return 1
+        _Abs="${_DstRoot%/}/$_Unesc"
+        [ -f "$_Abs" ] && [ ! -L "$_Abs" ] || return 1
+        _M="$(w2u_mtime "$_Abs")" || return 1
+        _Hit=0
+        for _G in $_KlemmGrenzen; do
+            if [ "$_M" = "$_G" ]; then
+                _Hit=1
+            fi
+        done
+        [ "$_Hit" -eq 1 ] || return 1
+        printf '%s\n' "$_P" >> "$_Work/cand" || return 1
+        # "./" davor: ein Name mit "#" oder ";" am Anfang ist sonst in
+        # --files-from ein Kommentar. NUL-getrennt, weil ein entschluesselter
+        # Name einen Zeilenumbruch enthalten kann.
+        printf './%s\0' "$_Unesc" >> "$_Work/list" || return 1
+        # Klartext fuer den Menschen (wie ls ihn zeigt); nur ein Name mit
+        # Steuerzeichen (Tab, Zeilenumbruch) bleibt escaped, sonst zerfiele
+        # eine Ausnahme auf zwei Zeilen.
+        case "$_Unesc" in
+            *[[:cntrl:]]*)
+                printf '%s\t%s\n' "$_P" "$_M" >> "$_Work/exc" || return 1
+                ;;
+            *)
+                printf '%s\t%s\n' "$_Unesc" "$_M" >> "$_Work/exc" || return 1
+                ;;
+        esac
+    done < "$_Find"
+
+    _Args=( -lt -W -n -i -c "--timeout=$_RsyncTimeout" )
+    [ -n "$_XProto" ] && _Args=( "${_Args[@]}" "$_XProto" )
+    _Args=( "${_Args[@]}" --from0 "--files-from=$_Work/list" )
+    "$_RsyncBin" "${_Args[@]}" "$_SrcUrl/" "$_DstRoot/" > "$_Work/out" 2>&1 || _Rc=$?
+    if [ "$_Rc" -ne 0 ]; then
+        printf 'VERIFY: Pruefsummenlauf ueber %s Datei(en) mit Klemmdatum endete mit rc %s - keine Ausnahme\n' "$_N" "$_Rc"
+        return 1
+    fi
+    # --files-from listet die Wurzel "./" mit - ihre mtime weicht systematisch
+    # ab (Mountpunkt, siehe w2u_verify) und wird dort wie hier ausgefiltert.
+    # NUR die Wurzel: jede andere Verzeichniszeile haette schon der Hauptlauf
+    # gemeldet, hier waere sie unerklaerlich -> keine Ausnahme.
+    _GrepRc=0
+    grep -Ev '^\.d\.\.t[.]* \./$' "$_Work/out" > "$_Work/outf" || _GrepRc=$?
+    if [ "$_GrepRc" -gt 1 ]; then
+        printf 'VERIFY: Ausgabe des Pruefsummenlaufs nicht lesbar (grep rc %s) - keine Ausnahme\n' "$_GrepRc"
+        return 1
+    fi
+    _GrepRc=0
+    grep -vEq '^\.f\.\.t[.]* ' "$_Work/outf" || _GrepRc=$?
+    if [ "$_GrepRc" -ne 1 ]; then
+        printf 'VERIFY: Pruefsummenlauf meldet mehr als reine Zeitabweichungen - keine Ausnahme\n'
+        return 1
+    fi
+    sed 's/^[^ ]* //' "$_Work/outf" | LC_ALL=C sort > "$_Work/got" || return 1
+    LC_ALL=C sort "$_Work/cand" > "$_Work/want" || return 1
+    if ! cmp -s "$_Work/got" "$_Work/want"; then
+        printf 'VERIFY: Pruefsummenlauf hat nicht jede Datei mit Klemmdatum genau einmal bestaetigt - keine Ausnahme\n'
+        return 1
+    fi
+    if [ -z "$_LogDir" ] || ! cat "$_Work/exc" > "$_LogDir/verify-ausnahmen.log"; then
+        printf 'VERIFY: Ausnahmenliste nicht schreibbar - keine Ausnahme\n'
+        return 1
+    fi
+    _VerifyExcN="$_N"
+    return 0
 }
 
 # Anzahl regulaerer Dateien in der Quelle, oder eine LEERE Ausgabe, wenn sie
@@ -2960,7 +3170,11 @@ w2u_report() {
             _Fail=1
             ;;
         sauber)
-            printf ' Verify          : Vergleichslauf ohne Befunde\n'
+            if [ "${_VerifyExcN:-0}" -gt 0 ]; then
+                printf ' Verify          : OK, %s Datei(en) mit Datum ausserhalb des Ziel-Dateisystems (Inhalt per Pruefsumme gleich), siehe verify-ausnahmen.log\n' "$_VerifyExcN"
+            else
+                printf ' Verify          : Vergleichslauf ohne Befunde\n'
+            fi
             ;;
         *)
             :
@@ -4221,6 +4435,9 @@ w2u_verify_step() {
         head -50 "$_LogDir/verify.log" >&2
     else
         _VerifyState="sauber"
+        if [ "${_VerifyExcN:-0}" -gt 0 ]; then
+            w2u_log "Verify: $_VerifyExcN Datei(en) mit Klemmdatum, Inhalt per Pruefsumme gleich ($_LogDir/verify-ausnahmen.log)"
+        fi
     fi
 }
 
