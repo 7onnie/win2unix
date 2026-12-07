@@ -48,7 +48,7 @@
 #                main                           der Ablauf, und nur er
 # ---------------------------------------------------------------------------
 
-W2U_VERSION="0.4.2"
+W2U_VERSION="0.4.3"
 
 # ---------- Konfiguration (Zero-Touch: alles hier, keine Rueckfragen) ----------
 _JobCnt=0              # 0 = Auto-Messung (Spec 5.4)
@@ -210,6 +210,7 @@ _LogDirOwned=0        # 1 = das Logverzeichnis stammt aus unserem mktemp und
                       # NIE angefasst - "rm -rf" auf einen fremden Pfad waere
                       # der einzige Weg, wie dieses Werkzeug Daten zerstoert.
 _VerifyExcN=0         # Issue #22: gepruefte Ausnahmen des letzten Verify
+_VerifyExcD=0         # Issue #23: davon Verzeichnisse (in _VerifyExcN NICHT enthalten)
 _VerifyState=""       # "", "sauber" oder "befunde". Von main() nach dem
                       # Vergleichslauf gesetzt, vom Abschlussbericht gelesen
                       # Befunde im Verify muessen im BERICHT landen, nicht
@@ -2229,6 +2230,7 @@ w2u_verify() {
     # Issue #22: Ausnahmen gelten nur fuer DIESEN Lauf. Eine Liste aus einem
     # frueheren Lauf neben einem FAIL waere eine falsche Spur.
     _VerifyExcN=0
+    _VerifyExcD=0
     [ -n "$_LogDir" ] && rm -f "$_LogDir/verify-ausnahmen.log"
     # In $_TmpDir, nicht direkt in $TMPDIR: nur $_TmpDir raeumt w2u_cleanup weg.
     # Ein Ctrl-C mitten im Vergleichslauf liess diese Datei sonst liegen - und
@@ -2373,10 +2375,25 @@ w2u_verify_klemm() {
     return "$_Rc"
 }
 
+# Issue #23: Verzeichnisse. Eine Zeile ".d..t <pfad>/" (nie die Wurzel "./")
+# ist Kandidat wie eine Datei, nur ohne Pruefsumme - die hat ein Verzeichnis
+# nicht. An ihre Stelle tritt das QUELLdatum, gelesen per --list-only ueber
+# genau diese Verzeichnisse (ein Lauf, --files-from: keine Glob-Expansion im
+# Daemon - nachgemessen, ein Pfad "x/[1]" listet sonst das Geschwister "x/1").
+# Das Jahr muss klar ausserhalb des Bereichs liegen, den die getroffene Grenze
+# markiert; das Grenzjahr selbst ist KEINE Ausnahme (Zeitzone, Sicherheitsabstand):
+#   -2147483648 (1901-12-13)  -> Quelljahr <= 1900
+#    2147483647 (2038-01-19)  -> Quelljahr >= 2039
+#   15032385535 (2446-05-10)  -> Quelljahr >= 2447
+# Gelesen mit TZ=UTC und LC_ALL=C (festes Datumsformat, Groesse mit "," statt
+# lokalem Tausenderzeichen). Jede Zeile, die nicht genau dem Listenformat
+# entspricht, ein fehlender oder doppelter Ordner, ein Nicht-Verzeichnis oder
+# rc != 0: keine Ausnahme. In der Ausnahmenliste traegt ein Ordner die dritte
+# Spalte "ordner"; $_VerifyExcD zaehlt sie getrennt von $_VerifyExcN (Dateien).
 w2u_verify_klemm_in() {
-    local _Find="$1" _Work="$2" _GrepRc=0 _N _Line _P _Abs _M _G _Hit _Rc=0
-    local _Args
-    grep -vEq '^[.>]f\.\.t[.]* ' "$_Find" || _GrepRc=$?
+    local _Find="$1" _Work="$2" _GrepRc=0 _N _NF=0 _ND=0 _Line _P _Rel _Abs _M _G _Hit _Rc=0
+    local _Args _Typ
+    grep -vEq '^([.>]f\.\.t[.]* |\.d\.\.t[.]* .+/$)' "$_Find" || _GrepRc=$?
     # 1 = KEINE Zeile ausser reinen Zeitzeilen. 0 = es gibt andere, >1 = Fehler.
     [ "$_GrepRc" -eq 1 ] || return 1
     _N="$(grep -c . "$_Find")" || return 1
@@ -2391,11 +2408,31 @@ w2u_verify_klemm_in() {
     : > "$_Work/cand" || return 1
     : > "$_Work/list" || return 1
     : > "$_Work/exc" || return 1
+    : > "$_Work/dirs" || return 1
+    : > "$_Work/dwant" || return 1
     while IFS= read -r _Line; do
         _P="${_Line#* }"
         w2u_unescape "$_P" || return 1
-        _Abs="${_DstRoot%/}/$_Unesc"
-        [ -f "$_Abs" ] && [ ! -L "$_Abs" ] || return 1
+        case "$_Line" in
+            .d*)
+                _Typ="d"
+                _Rel="${_Unesc%/}"
+                # Die Wurzel filtert schon w2u_verify; hier waere sie ein
+                # Kandidat ohne Namen. Steuerzeichen: der Namensabgleich mit
+                # dem Listing ist zeilenweise - keine Ausnahme.
+                case "$_Rel" in
+                    ''|.|./*|*[[:cntrl:]]*) return 1 ;;
+                esac
+                _Abs="${_DstRoot%/}/$_Rel"
+                [ -d "$_Abs" ] && [ ! -L "$_Abs" ] || return 1
+                ;;
+            *)
+                _Typ="f"
+                _Rel="$_Unesc"
+                _Abs="${_DstRoot%/}/$_Rel"
+                [ -f "$_Abs" ] && [ ! -L "$_Abs" ] || return 1
+                ;;
+        esac
         _M="$(w2u_mtime "$_Abs")" || return 1
         _Hit=0
         for _G in $_KlemmGrenzen; do
@@ -2404,11 +2441,19 @@ w2u_verify_klemm_in() {
             fi
         done
         [ "$_Hit" -eq 1 ] || return 1
-        printf '%s\n' "$_P" >> "$_Work/cand" || return 1
+        printf '%s %s\n' "$_Typ" "$_P" >> "$_Work/cand" || return 1
         # "./" davor: ein Name mit "#" oder ";" am Anfang ist sonst in
         # --files-from ein Kommentar. NUL-getrennt, weil ein entschluesselter
         # Name einen Zeilenumbruch enthalten kann.
-        printf './%s\0' "$_Unesc" >> "$_Work/list" || return 1
+        printf './%s\0' "$_Rel" >> "$_Work/list" || return 1
+        if [ "$_Typ" = "d" ]; then
+            _ND=$((_ND + 1))
+            printf './%s\0' "$_Rel" >> "$_Work/dirs" || return 1
+            printf '%s\t%s\n' "$_Rel" "$_M" >> "$_Work/dwant" || return 1
+            printf '%s\t%s\tordner\n' "$_Unesc" "$_M" >> "$_Work/exc" || return 1
+            continue
+        fi
+        _NF=$((_NF + 1))
         # Klartext fuer den Menschen (wie ls ihn zeigt); nur ein Name mit
         # Steuerzeichen (Tab, Zeilenumbruch) bleibt escaped, sonst zerfiele
         # eine Ausnahme auf zwei Zeilen.
@@ -2421,19 +2466,21 @@ w2u_verify_klemm_in() {
                 ;;
         esac
     done < "$_Find"
+    [ $((_NF + _ND)) -eq "$_N" ] || return 1
 
     _Args=( -lt -W -n -i -c "--timeout=$_RsyncTimeout" )
     [ -n "$_XProto" ] && _Args=( "${_Args[@]}" "$_XProto" )
     _Args=( "${_Args[@]}" --from0 "--files-from=$_Work/list" )
     "$_RsyncBin" "${_Args[@]}" "$_SrcUrl/" "$_DstRoot/" > "$_Work/out" 2>&1 || _Rc=$?
     if [ "$_Rc" -ne 0 ]; then
-        printf 'VERIFY: Pruefsummenlauf ueber %s Datei(en) mit Klemmdatum endete mit rc %s - keine Ausnahme\n' "$_N" "$_Rc"
+        printf 'VERIFY: Pruefsummenlauf ueber %s Datei(en)/Ordner mit Klemmdatum endete mit rc %s - keine Ausnahme\n' "$_N" "$_Rc"
         return 1
     fi
     # --files-from listet die Wurzel "./" mit - ihre mtime weicht systematisch
     # ab (Mountpunkt, siehe w2u_verify) und wird dort wie hier ausgefiltert.
-    # NUR die Wurzel: jede andere Verzeichniszeile haette schon der Hauptlauf
-    # gemeldet, hier waere sie unerklaerlich -> keine Ausnahme.
+    # NUR die Wurzel: eine Verzeichniszeile ist nur fuer einen Ordner-Kandidaten
+    # erwartet (Issue #23); jede andere haette schon der Hauptlauf gemeldet,
+    # hier waere sie unerklaerlich -> der Abgleich unten scheitert.
     _GrepRc=0
     grep -Ev '^\.d\.\.t[.]* \./$' "$_Work/out" > "$_Work/outf" || _GrepRc=$?
     if [ "$_GrepRc" -gt 1 ]; then
@@ -2441,22 +2488,97 @@ w2u_verify_klemm_in() {
         return 1
     fi
     _GrepRc=0
-    grep -vEq '^\.f\.\.t[.]* ' "$_Work/outf" || _GrepRc=$?
+    grep -vEq '^(\.f\.\.t[.]* |\.d\.\.t[.]* .+/$)' "$_Work/outf" || _GrepRc=$?
     if [ "$_GrepRc" -ne 1 ]; then
         printf 'VERIFY: Pruefsummenlauf meldet mehr als reine Zeitabweichungen - keine Ausnahme\n'
         return 1
     fi
-    sed 's/^[^ ]* //' "$_Work/outf" | LC_ALL=C sort > "$_Work/got" || return 1
+    # Typ (f/d) aus dem Itemize-String plus Pfad: jeder Kandidat genau einmal,
+    # und als das, was er im Hauptlauf war.
+    sed 's/^\.\([fd]\)[^ ]* /\1 /' "$_Work/outf" | LC_ALL=C sort > "$_Work/got" || return 1
     LC_ALL=C sort "$_Work/cand" > "$_Work/want" || return 1
     if ! cmp -s "$_Work/got" "$_Work/want"; then
-        printf 'VERIFY: Pruefsummenlauf hat nicht jede Datei mit Klemmdatum genau einmal bestaetigt - keine Ausnahme\n'
+        printf 'VERIFY: Pruefsummenlauf hat nicht jeden Kandidaten mit Klemmdatum genau einmal bestaetigt - keine Ausnahme\n'
         return 1
+    fi
+    if [ "$_ND" -gt 0 ]; then
+        w2u_verify_klemm_dirs "$_Work" || return 1
     fi
     if [ -z "$_LogDir" ] || ! cat "$_Work/exc" > "$_LogDir/verify-ausnahmen.log"; then
         printf 'VERIFY: Ausnahmenliste nicht schreibbar - keine Ausnahme\n'
         return 1
     fi
-    _VerifyExcN="$_N"
+    _VerifyExcN="$_NF"
+    _VerifyExcD="$_ND"
+    return 0
+}
+
+# Issue #23: Quelldatum der Ordner-Kandidaten ($_Work/dirs, NUL-getrennt;
+# $_Work/dwant: "pfad<TAB>ziel-mtime") gegen die getroffene Grenze. rc 0 nur,
+# wenn JEDER Ordner genau einmal als Verzeichnis gelistet ist und sein Jahr
+# klar ausserhalb des Bereichs liegt.
+w2u_verify_klemm_dirs() {
+    local _Work="$1" _Args _Rc=0 _Re
+    _Args=( -n --list-only "--timeout=$_RsyncTimeout" )
+    [ -n "$_XProto" ] && _Args=( "${_Args[@]}" "$_XProto" )
+    _Args=( "${_Args[@]}" --from0 "--files-from=$_Work/dirs" )
+    # Ziel ist ein nie angelegtes Verzeichnis: --files-from verlangt eines,
+    # --list-only plus -n schreibt nichts.
+    TZ=UTC LC_ALL=C "$_RsyncBin" "${_Args[@]}" "$_SrcUrl/" "$_Work/nichts/" > "$_Work/lo" 2> "$_Work/lo.err" || _Rc=$?
+    if [ "$_Rc" -ne 0 ]; then
+        printf 'VERIFY: Quelldatum der Ordner mit Klemmdatum nicht lesbar (rc %s) - keine Ausnahme\n' "$_Rc"
+        # Die ersten Zeilen der rsync-Fehlerausgabe gehoeren in den Befund:
+        # $_Work raeumt der Aufrufer gleich weg, und ohne die Ursache
+        # ("link_stat failed", "vanished") ist rc 23 auf dem Ziel nur per
+        # Nachlauf zu deuten.
+        head -5 "$_Work/lo.err" 2>/dev/null | sed 's/^/VERIFY:   rsync: /'
+        return 1
+    fi
+    if [ ! -s "$_Work/lo" ]; then
+        printf 'VERIFY: Quelldatum der Ordner mit Klemmdatum: leeres Listing - keine Ausnahme\n'
+        return 1
+    fi
+    # Geparst unter LC_ALL=C (die Ausgabe ist unter C escaped, ein Rest-Byte
+    # ist dort kein ungueltiges Zeichen). Jede Zeile MUSS dem Format genuegen.
+    _Re='^([-dlbcps])[^ ]* +[0-9.,]+ ([0-9]{4,})/[0-9]{2}/[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} (.+)$'
+    (
+        LC_ALL=C
+        while IFS= read -r _Line; do
+            [[ $_Line =~ $_Re ]] || exit 1
+            _T="${BASH_REMATCH[1]}"
+            _Y="${BASH_REMATCH[2]}"
+            w2u_unescape "${BASH_REMATCH[3]}" || exit 1
+            case "$_Unesc" in
+                *[[:cntrl:]]*) continue ;;
+            esac
+            printf '%s\t%s\t%s\n' "$_Unesc" "$_Y" "$_T"
+        done < "$_Work/lo"
+    ) > "$_Work/src" || {
+        printf 'VERIFY: Quelldatum der Ordner mit Klemmdatum: Listing nicht lesbar - keine Ausnahme\n'
+        return 1
+    }
+    if [ ! -s "$_Work/src" ]; then
+        printf 'VERIFY: Quelldatum der Ordner mit Klemmdatum: kein verwertbarer Eintrag im Listing - keine Ausnahme\n'
+        return 1
+    fi
+    # Grenze -> geforderter Jahresbereich der Quelle (siehe Kopf).
+    LC_ALL=C awk -F '\t' '
+        NR == FNR { _C[$1]++; _Y[$1] = $2; _T[$1] = $3; next }
+        {
+            _Ok = 0
+            if (_C[$1] == 1 && _T[$1] == "d") {
+                _J = _Y[$1] + 0
+                if ($2 == "-2147483648" && _J <= 1900) _Ok = 1
+                if ($2 == "2147483647" && _J >= 2039) _Ok = 1
+                if ($2 == "15032385535" && _J >= 2447) _Ok = 1
+            }
+            if (!_Ok) {
+                printf "VERIFY: Ordner %s: Ziel auf Klemmgrenze %s, Quelldatum (Jahr %s) liegt nicht klar ausserhalb - keine Ausnahme\n", $1, $2, (_C[$1] == 1 ? _Y[$1] : "nicht eindeutig gelistet")
+                _Bad = 1
+            }
+        }
+        END { exit _Bad ? 1 : 0 }
+    ' "$_Work/src" "$_Work/dwant" || return 1
     return 0
 }
 
@@ -3170,7 +3292,12 @@ w2u_report() {
             _Fail=1
             ;;
         sauber)
-            if [ "${_VerifyExcN:-0}" -gt 0 ]; then
+            if [ "${_VerifyExcD:-0}" -gt 0 ] && [ "${_VerifyExcN:-0}" -eq 0 ]; then
+                # Nur Ordner: keine Pruefsummen-Aussage fuer Dateien, die es nicht gibt.
+                printf ' Verify          : OK, 0 Datei(en) und %s Ordner mit Datum ausserhalb des Ziel-Dateisystems (Ordner per Quelldatum geprueft), siehe verify-ausnahmen.log\n' "$_VerifyExcD"
+            elif [ "${_VerifyExcD:-0}" -gt 0 ]; then
+                printf ' Verify          : OK, %s Datei(en) und %s Ordner mit Datum ausserhalb des Ziel-Dateisystems (Dateien per Pruefsumme gleich, Ordner per Quelldatum geprueft), siehe verify-ausnahmen.log\n' "${_VerifyExcN:-0}" "$_VerifyExcD"
+            elif [ "${_VerifyExcN:-0}" -gt 0 ]; then
                 printf ' Verify          : OK, %s Datei(en) mit Datum ausserhalb des Ziel-Dateisystems (Inhalt per Pruefsumme gleich), siehe verify-ausnahmen.log\n' "$_VerifyExcN"
             else
                 printf ' Verify          : Vergleichslauf ohne Befunde\n'
@@ -4435,7 +4562,11 @@ w2u_verify_step() {
         head -50 "$_LogDir/verify.log" >&2
     else
         _VerifyState="sauber"
-        if [ "${_VerifyExcN:-0}" -gt 0 ]; then
+        if [ "${_VerifyExcD:-0}" -gt 0 ] && [ "${_VerifyExcN:-0}" -eq 0 ]; then
+            w2u_log "Verify: $_VerifyExcD Ordner mit Klemmdatum, per Quelldatum geprueft ($_LogDir/verify-ausnahmen.log)"
+        elif [ "${_VerifyExcD:-0}" -gt 0 ]; then
+            w2u_log "Verify: ${_VerifyExcN:-0} Datei(en) und $_VerifyExcD Ordner mit Klemmdatum, Dateien per Pruefsumme gleich, Ordner per Quelldatum ($_LogDir/verify-ausnahmen.log)"
+        elif [ "${_VerifyExcN:-0}" -gt 0 ]; then
             w2u_log "Verify: $_VerifyExcN Datei(en) mit Klemmdatum, Inhalt per Pruefsumme gleich ($_LogDir/verify-ausnahmen.log)"
         fi
     fi
