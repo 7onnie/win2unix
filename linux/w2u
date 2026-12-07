@@ -415,11 +415,14 @@ def fmt_eta(secs) -> str:
 
 def _fmt_rest(eta, basis) -> str:
     """REST-Zelle je Basis (Issue #18): Bytes ohne Zeichen, Chunk-Rueckfall
-    grob mit "~", Neustart (vorhandene Chunks werden geprueft) als "prüft".
+    grob mit "~", Neustart (vorhandene Chunks werden geprueft) als "~" mit
+    der Chunk-Restzeit oder, ohne Zahl, als "prüft".
     Ohne eta_basis (alter pull.sh) wie bisher."""
-    if basis == "prueft":
-        return "prüft"
     s = fmt_eta(eta)
+    if basis == "prueft":
+        # Bytes flach, Chunks laufen durch: die Chunk-Restzeit ist hier die
+        # einzige Schaetzung (Review #18), sonst "prüft".
+        return "~" + s if s and s != "stockt" else "prüft"
     if basis == "chunks" and s and s != "stockt":
         return "~" + s
     return s
@@ -543,7 +546,16 @@ def render_rows(states: list, rates: dict) -> list:
     """Reine Funktion: Zustaende -> Tabellenzeilen (Text). Testbar ohne curses."""
     rows = []
     for s in states:
-        prog = " ".join(x for x in (s["progress"], s["gb"], rates.get(s["name"], "")) if x)
+        # Was nicht ganz in die Spalte passt, faellt ganz weg: ein abgeschnittenes
+        # "40 MB/s" stand sonst als "4" da (Review #18).
+        prog = s["progress"]
+        for x in (s["gb"], rates.get(s["name"], "")):
+            if not x:
+                continue
+            cand = f"{prog} {x}" if prog else x
+            if prog and len(cand) > COLS[4][1]:
+                continue
+            prog = cand
         label = s["label"] + (" ✓" if s["label"] == "erledigt" else "")
         cells = [s["name"], short_src(s["src"], 22), label, s["phase"] or "–", prog or "–",
                  s.get("eta") or "–", s["restarts"]]

@@ -88,6 +88,12 @@ _EtaDuPause=300        # Issue #18: Sekunden Pause zwischen zwei du-Messungen fu
                        # Restzeit (mindestens; dauert ein du laenger, ruht der Takt
                        # so lange wie das du). Test: W2U_DU_PAUSE
 _EtaFlatKb=1024        # Zuwachs darunter gilt als "keine Bytes" (Stillstand)
+_EtaCutPct=5           # Langfenster: ein du-Schritt unter so viel Prozent der
+                       # Kurzfenster-Rate gilt als Stillstand und schneidet (ein
+                       # Rinnsal nach einem Neustart ist kein Transfer)
+_EtaSkipDiv=10         # Neustart erkennen: waechst das Ziel um weniger als 1/n der
+                       # Bytes der im Kurzfenster fertigen Chunks, ueberspringt
+                       # rsync Vorhandenes ("prueft"), statt zu kopieren
 _MaxItems=200000       # Notbremse gegen explodierende Ebenen
 _RsyncBin=""           # leer = automatisch suchen
 _LogDir=""             # leer = unter dem Zielverzeichnis anlegen
@@ -308,6 +314,17 @@ w2u_status() {
         sleep 0.05 2>/dev/null || sleep 1
     done
     [ "$_Try" -ge 100 ] || _Locked=1
+    # Phasen-Sperre (Herzschlag): steht in der Datei eine andere Phase als
+    # _StatusOnlyPhase, nichts schreiben, rc 1.
+    if [ -n "${_StatusOnlyPhase:-}" ] && [ -f "$_StatusFile" ]; then
+        _Line="$(sed -n 's/^phase=//p' "$_StatusFile" 2>/dev/null | tail -n 1)"
+        if [ "$_Line" != "$_StatusOnlyPhase" ]; then
+            if [ "$_Locked" -eq 1 ]; then
+                rmdir "$_Lk" 2>/dev/null || true
+            fi
+            return 1
+        fi
+    fi
     _Tmp="$(mktemp "${_StatusFile}.tmp.XXXXXX" 2>/dev/null)" || _Tmp="${_StatusFile}.tmp.$$.${BASHPID:-$RANDOM}"
     # mktemp legt 0600 an. Der Dienst schreibt als root, die TUI liest als
     # Bediener - ohne das sah sie nur "-" (0.3.2, auf dem Zielrechner gefunden).
@@ -493,14 +510,47 @@ w2u_open_bytes() {
 # rsync raeumt Tempdateien ab, Neustart, Uhrsprung), beginnt die Reihe neu.
 # Das Langfenster beginnt nach dem letzten Stillstand: sonst drueckte die
 # flache Ueberspring-Phase nach einem Neustart die Rate eine Stunde lang.
+# Stillstand heisst dort: Schritt unter _EtaFlatKb ODER unter _EtaCutPct der
+# Kurzfenster-Rate - ein Rinnsal geaenderter Dateien beim Ueberspringen ist
+# kein Transfer (Review #18).
+# Das Fenster haengt am juengsten Sample, nicht an "jetzt": braucht du 20 min,
+# liegen Samples 40 min auseinander, und ab "jetzt" gerechnet fiele das
+# vorige staendig heraus (Review #18). "none" nur, wenn auch das juengste
+# Sample aelter als das Fenster ist.
+# HISTORIE (optional): "zeit:offen_kb ..." je Herzschlag-Takt. Waechst das Ziel
+# im Kurzfenster um weniger als 1/_EtaSkipDiv der Bytes, deren Chunks in
+# derselben Spanne fertig wurden, ist das Ueberspringen nach einem Neustart
+# -> flat (das Bytewachstum ist dann kein Mass fuer den Rest).
 w2u_byte_eta() {
-    local _Samples="$1" _Now="$2" _OpenKb="$3"
+    local _Samples="$1" _Now="$2" _OpenKb="$3" _Hist="${4:-}"
     if [ ! -s "$_Samples" ]; then
         echo "none - - -"
         return 0
     fi
     awk -v _Now="$_Now" -v _Open="$_OpenKb" -v _Win="$_EtaWindow" \
-        -v _Warm="$_EtaWarmup" -v _Flat="$_EtaFlatKb" '
+        -v _Warm="$_EtaWarmup" -v _Flat="$_EtaFlatKb" -v _CutPct="$_EtaCutPct" \
+        -v _SkipDiv="$_EtaSkipDiv" -v _Hist="$_Hist" '
+        # Offene KB laut Historie zur Zeit t: letzter Eintrag bis t, sonst der
+        # frueheste (unterschaetzt die fertigen Bytes - im Zweifel kein "prueft").
+        function open_at(t,    i, v) {
+            v = -1
+            for (i = 1; i <= hn; i++) {
+                if (HT[i] <= t) v = HO[i]
+            }
+            if (v < 0 && hn > 0) v = HO[1]
+            return v
+        }
+        BEGIN {
+            hn = 0
+            m = split(_Hist, _P, " ")
+            for (i = 1; i <= m; i++) {
+                if (split(_P[i], _Q, ":") == 2 && _Q[1] ~ /^[0-9]+$/ && _Q[2] ~ /^[0-9]+$/) {
+                    hn++
+                    HT[hn] = _Q[1] + 0
+                    HO[hn] = _Q[2] + 0
+                }
+            }
+        }
         $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ { next }
         {
             t = $1 + 0
@@ -512,9 +562,9 @@ w2u_byte_eta() {
             B[n] = $3
         }
         END {
+            if (n == 0 || _Now - T[n] > _Win) { print "none - - -"; exit }
             f = 1
-            while (f <= n && _Now - T[f] > _Win) f++
-            if (f > n) { print "none - - -"; exit }
+            while (f < n && T[n] - T[f] > _Win) f++
             bas = (B[n] == "bloecke") ? "bytes-bloecke" : "bytes"
             if (_Open + 0 <= 0) { print "ok 0 - " bas; exit }
             # Kurzfenster: juengstes Sample, das mindestens _Warm alt ist.
@@ -524,14 +574,19 @@ w2u_byte_eta() {
             }
             if (j == 0) { print "warm - - " bas; exit }
             if (K[n] - K[j] < _Flat) { print "flat - - " bas; exit }
-            # Langfenster ab dem letzten Stillstand.
+            if (hn > 0) {
+                fin = open_at(T[j]) - open_at(T[n])
+                if (fin > 0 && (K[n] - K[j]) * _SkipDiv < fin) { print "flat - - " bas; exit }
+            }
+            rk = (K[n] - K[j]) / (T[n] - T[j])
+            # Langfenster ab dem letzten Stillstand (absolut oder relativ).
             s = f
             for (i = n; i > f; i--) {
-                if (K[i] - K[i - 1] < _Flat) { s = i; break }
+                d = K[i] - K[i - 1]
+                if (d < _Flat || d * 100 < rk * _CutPct * (T[i] - T[i - 1])) { s = i; break }
             }
             if (T[n] - T[s] < _Warm) { print "warm - - " bas; exit }
             rl = (K[n] - K[s]) / (T[n] - T[s])
-            rk = (K[n] - K[j]) / (T[n] - T[j])
             r = (rk < rl) ? rk : rl
             printf "ok %.0f %.0f %s\n", _Open / r, r, bas
         }
@@ -564,15 +619,20 @@ w2u_chunks_moved() {
 #   keine Tabelle / gesamt 0, oder kein frisches du-Sample -> Chunk-Restzeit, chunks
 #   offen = 0                                -> 0, bytes
 #   Bytes wachsen seit 10 min                -> Restzeit, bytes / bytes-bloecke
-#   Messung noch keine 10 min                -> leer, bytes
-#   keine Bytes, aber Chunks werden fertig   -> leer, prueft (Neustart: rsync
-#                                               ueberspringt Vorhandenes)
+#   Messung noch keine 10 min                -> Chunk-Restzeit, chunks; ohne
+#                                               Zahl (auch "stockt") leer, bytes
+#   keine Bytes (oder nur ein Rinnsal gegen  -> Chunk-Restzeit oder leer, prueft
+#   die fertigen Chunks), Chunks fertig         (Neustart: rsync ueberspringt
+#                                               Vorhandenes)
 #   keine Bytes und kein Chunk               -> stockt, bytes
+# In warm und prueft gilt nur eine ZAHL aus der Chunk-Schaetzung: ihr "stockt"
+# bei 0/95 nach 10 min war genau der Fehler aus #18 (Review #18).
 # CHUNKS_GESAMT fehlt -> Zeilenzahl der Tabelle. w2u_eta_sample laeuft immer
 # mit: es haelt das Chunk-Fenster fuer den Rueckfall und fuer "prueft".
+# Dazu die Historie der offenen KB je Takt (_EtaHT/_EtaHO) fuer w2u_byte_eta.
 w2u_eta_pick() {
     local _Phase="$1" _Now="$2" _Done="$3" _Table="$4" _Res="$5" _Samples="$6" _Total="${7:-}"
-    local _Ob _Tot _Open _OpenKb _St _E _R _B
+    local _Ob _Tot _Open _OpenKb _St _E _R _B _ChunkEta _Hist _I _Last
     _Eta=""
     _EtaBasis=""
     _BytesOpen=""
@@ -585,6 +645,11 @@ w2u_eta_pick() {
         _Total="$(grep -c . "$_Table")" || _Total=""
     fi
     w2u_eta_sample "$_Phase|$_Total" "$_Now" "$_Done"
+    _ChunkEta=""
+    case "$_Eta" in
+        ''|*[!0-9]*) ;;
+        *) _ChunkEta="$_Eta" ;;
+    esac
     _EtaBasis="chunks"
     _Ob="$(w2u_open_bytes "$_Table" "$_Res")"
     _Tot="${_Ob% *}"
@@ -605,7 +670,32 @@ w2u_eta_pick() {
         return 0
     fi
     _OpenKb=$(( (_Open + 1023) / 1024 ))
-    set -- $(w2u_byte_eta "$_Samples" "$_Now" "$_OpenKb")
+    # Historie: neu bei anderer Phase/Gesamtzahl oder wenn offen waechst;
+    # aelter als drei Fenster faellt weg (das Fenster haengt am juengsten
+    # du-Sample und reicht so hoechstens zwei Fenster zurueck).
+    _Last=$(( ${#_EtaHO[@]} - 1 ))
+    if [ "$_EtaHKey" != "$_Phase|$_Total" ] || { [ "$_Last" -ge 0 ] && [ "$_OpenKb" -gt "${_EtaHO[$_Last]}" ]; }; then
+        _EtaHKey="$_Phase|$_Total"
+        _EtaHT=()
+        _EtaHO=()
+    fi
+    _EtaHT[${#_EtaHT[@]}]="$_Now"
+    _EtaHO[${#_EtaHO[@]}]="$_OpenKb"
+    _I=0
+    while [ "$_I" -lt "${#_EtaHT[@]}" ] && [ $((_Now - _EtaHT[_I])) -gt $((3 * _EtaWindow)) ]; do
+        _I=$((_I + 1))
+    done
+    if [ "$_I" -gt 0 ]; then
+        _EtaHT=( "${_EtaHT[@]:$_I}" )
+        _EtaHO=( "${_EtaHO[@]:$_I}" )
+    fi
+    _Hist=""
+    _I=0
+    while [ "$_I" -lt "${#_EtaHT[@]}" ]; do
+        _Hist="$_Hist ${_EtaHT[$_I]}:${_EtaHO[$_I]}"
+        _I=$((_I + 1))
+    done
+    set -- $(w2u_byte_eta "$_Samples" "$_Now" "$_OpenKb" "$_Hist")
     _St="${1:-none}"
     _E="${2:--}"
     _R="${3:--}"
@@ -618,12 +708,17 @@ w2u_eta_pick() {
             _EtaBasis="$_B"
             ;;
         warm)
-            _Eta=""
-            _EtaBasis="$_B"
+            if [ -n "$_ChunkEta" ]; then
+                _Eta="$_ChunkEta"
+                _EtaBasis="chunks"
+            else
+                _Eta=""
+                _EtaBasis="$_B"
+            fi
             ;;
         flat)
             if w2u_chunks_moved "$_Now" "$_Done"; then
-                _Eta=""
+                _Eta="$_ChunkEta"
                 _EtaBasis="prueft"
             else
                 _Eta="stockt"
@@ -771,6 +866,9 @@ w2u_heartbeat_start() {
         _EtaKey=""
         _EtaT=()
         _EtaD=()
+        _EtaHKey=""
+        _EtaHT=()
+        _EtaHO=()
         _HbLastDuT=""
         while sleep "${W2U_HEARTBEAT_SECS:-30}"; do
             # $$ ist im Subshell der Hauptprozess. Ist er tot (kill -9), darf
@@ -819,17 +917,24 @@ w2u_heartbeat_start() {
                     _HbDuT=""
                     ;;
             esac
+            # Nur in die Phase schreiben, fuer die gerechnet wurde: setzt der
+            # Hauptprozess inzwischen phase=parallel (und leert bytes_open),
+            # brachte dieser Takt sonst die Werte des Vorlaufs zurueck ("100%",
+            # Review #18). Geprueft unter der Sperre von w2u_status.
+            _StatusOnlyPhase="$_HbPhase"
             if [ -n "$_HbDuT" ] && [ "$_HbDuT" != "$_HbLastDuT" ]; then
-                _HbLastDuT="$_HbDuT"
-                w2u_status "chunks_done=${_Done:-0}" "new_done=${_NewDone:-0}" \
+                if w2u_status "chunks_done=${_Done:-0}" "new_done=${_NewDone:-0}" \
                     "eta=$_Eta" "eta_at=$_HbNow" "eta_basis=$_EtaBasis" \
                     "bytes_open=$_BytesOpen" "rate_kbs=$_RateKbs" \
-                    "kb_dst=$_HbDuKb" "kb_dst_at=$_HbDuT"
+                    "kb_dst=$_HbDuKb" "kb_dst_at=$_HbDuT"; then
+                    _HbLastDuT="$_HbDuT"
+                fi
             else
                 w2u_status "chunks_done=${_Done:-0}" "new_done=${_NewDone:-0}" \
                     "eta=$_Eta" "eta_at=$_HbNow" "eta_basis=$_EtaBasis" \
                     "bytes_open=$_BytesOpen" "rate_kbs=$_RateKbs"
             fi
+            _StatusOnlyPhase=""
         done
     ) &
     _HbPid=$!

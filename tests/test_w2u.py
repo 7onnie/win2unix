@@ -436,6 +436,22 @@ class TestState(Base):
         row = self.w2u.render_rows([s], {})[0]
         self.assertIn("neu ~00:02:00", row)
 
+    def test_rest_prueft_mit_chunk_eta(self):
+        # Review #18: beim Neustart (prueft) bleibt die Chunk-Restzeit sichtbar,
+        # grob mit "~"; ohne Zahl steht "prüft". Passt mit "neu " in 13 Zeichen.
+        import time
+        now = int(time.time())
+        self._running()
+        self.st(phase="neu-zuerst", new_total=5, new_chunks=10, new_done=4, eta=2700, eta_at=now,
+                eta_basis="prueft", updated=now)
+        s = self.w2u.job_state("j1")
+        self.assertEqual(s["eta"], "neu ~00:00:45")
+        row = self.w2u.render_rows([s], {})[0]
+        self.assertIn("neu ~00:00:45", row)
+        self.assertEqual(self.w2u._fmt_rest("", "prueft"), "prüft")
+        self.assertEqual(self.w2u._fmt_rest("stockt", "prueft"), "prüft")
+        self.assertEqual(self.w2u._fmt_rest("2700", "prueft"), "~00:00:45")
+
 
 class TestEtaFormat(Base):
     def test_fmt(self):
@@ -477,6 +493,17 @@ class TestRender(Base):
         self.assertIn("02:03:00", rows[0])
         self.assertIn("erledigt ✓", rows[1])
         self.assertEqual(len(rows[0]), len(rows[1]))
+
+    def test_fortschritt_schneidet_kein_wort(self):
+        # Review #18: "neu 1200/2500 (250k) 37%" + GB + Rate passt nicht in 36
+        # Zeichen. Statt "... 1297.3 GB 4" faellt die Rate ganz weg.
+        st = {"name": "j", "src": "rsync://h/f/X", "label": "läuft", "phase": "neu-zuerst",
+              "progress": "neu 1200/2500 (250k) 37%", "gb": "1297.3 GB", "restarts": "0", "eta": ""}
+        row = self.w2u.render_rows([st], {"j": "40 MB/s"})[0]
+        self.assertIn("neu 1200/2500 (250k) 37% 1297.3 GB  ", row)
+        st2 = dict(st, phase="parallel", progress="1200/2500 37%")
+        row2 = self.w2u.render_rows([st2], {"j": "140 MB/s"})[0]
+        self.assertIn("1200/2500 37% 1297.3 GB 140 MB/s", row2)
 
 
 class TestTuiSafe(Base):

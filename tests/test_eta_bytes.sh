@@ -17,6 +17,8 @@ W2U_LIB_ONLY=1 . "$_Root/pull.sh"
 _EtaWindow=3600
 _EtaWarmup=600
 _EtaFlatKb=1024
+_EtaCutPct=5
+_EtaSkipDiv=10
 # Vor dem ersten Aufruf belegen: fehlt die Funktion noch (rot), soll set -u
 # nicht vor t_summary abbrechen.
 _Eta=""
@@ -85,6 +87,9 @@ eta_reset() {
     _EtaKey=""
     _EtaT=()
     _EtaD=()
+    _EtaHKey=""
+    _EtaHT=()
+    _EtaHO=()
     _Eta=""
     _EtaBasis=""
     _BytesOpen=""
@@ -115,11 +120,11 @@ for _Step in 0:0 300:10 600:30 900:50; do
     samples "$_S" $_Pts
     w2u_eta_pick parallel "$_T" "${_Step#*:}" "$_Tb100" "$_Rs" "$_S" 100 > /dev/null 2>&1
 done
-t_assert_eq "|prueft" "$_Eta|$_EtaBasis" "S6: Neustart, Bytes flach, Chunks steigen -> prueft, keine Zahl"
+t_assert_eq "900|prueft" "$_Eta|$_EtaBasis" "S6: Neustart, Bytes flach, Chunks steigen -> prueft mit Chunk-Restzeit"
 # S7: danach wachsen die Bytes wieder.
 samples "$_S" $_Pts 1200:5300000
 w2u_eta_pick parallel 1200 52 "$_Tb100" "$_Rs" "$_S" 100 > /dev/null 2>&1
-t_assert_eq "|bytes" "$_Eta|$_EtaBasis" "S7: nach dem Stillstand erst warm (Schnitt bei 900, Spanne 300)"
+t_assert_eq "1309|chunks" "$_Eta|$_EtaBasis" "S7: nach dem Stillstand erst warm (Schnitt bei 900) -> Chunk-Restzeit als Rueckfall"
 samples "$_S" $_Pts 1200:5300000 1500:5600000
 w2u_eta_pick parallel 1500 54 "$_Tb100" "$_Rs" "$_S" 100 > /dev/null 2>&1
 t_assert_eq "10240|bytes|1000" "$_Eta|$_EtaBasis|$_RateKbs" "S7: Rate 1000 KB/s ab dem Stillstand, nicht stockt, nicht 0"
@@ -164,6 +169,107 @@ eta_reset
 w2u_eta_sample "parallel|100" 1000 10
 w2u_eta_sample "parallel|100" 1600 22
 t_assert_eq "3900" "$_Eta" "S15: w2u_eta_sample unveraendert"
+
+# ---- Review-Funde #18 -----------------------------------------------------------
+# R1: Rinnsal nach einem Neustart (geaenderte Dateien in sonst vorhandenen
+# Chunks), danach 40 MB/s. Das Langfenster muss am Rinnsal schneiden, sonst
+# zieht die Ueberspring-Rate die Restzeit eine Stunde lang auf das Vierfache.
+_Pts=""
+_K=5000000
+for _T in 0 300 600 900 1200 1500 1800; do
+    _Pts="$_Pts $_T:$_K"
+    _K=$((_K + 2000))
+done
+_K=$((_K - 2000))
+for _T in 2100 2400; do
+    _K=$((_K + 12288000))
+    _Pts="$_Pts $_T:$_K"
+done
+samples "$_S" $_Pts
+t_assert_eq "ok 12800 40960 bytes" "$(w2u_byte_eta "$_S" 2400 524288000 2>&1)" "R1: Schnitt relativ zur Rate - Rinnsal zaehlt als Stillstand"
+# R1b: Rinnsal, waehrend Chunks mit vielen Bytes fertig werden -> Neustart
+# (prueft) mit Chunk-Restzeit, nicht "ok" mit ein paar KB/s (">99 Tage").
+eta_reset
+: > "$_TmpRoot/r1.res"
+_Pts=""
+_K=5000000
+_D=0
+for _T in 0 300 600 900 1200; do
+    _Pts="$_Pts $_T:$_K"
+    samples "$_S" $_Pts
+    w2u_eta_pick parallel "$_T" "$_D" "$_Tb100" "$_TmpRoot/r1.res" "$_S" 100 > /dev/null 2>&1
+    _N=0
+    while [ "$_N" -lt 10 ]; do
+        _D=$((_D + 1))
+        printf 'chunk.b%06d\t0\t1\n' "$_D" >> "$_TmpRoot/r1.res"
+        _N=$((_N + 1))
+    done
+    _K=$((_K + 2000))
+done
+t_assert_eq "1800|prueft" "$_Eta|$_EtaBasis" "R1b: Rinnsal, Chunks fertig -> prueft mit Chunk-Restzeit"
+# R1c: gesunder Lauf - 28 Messchunks zu 1 GiB rauschen schnell durch, die
+# Bytes am Ziel wachsen mit. Bleibt "bytes", obwohl die Chunk-Restzeit viel
+# kuerzer waere.
+eta_reset
+awk 'BEGIN { for (i = 1; i <= 28; i++) printf "chunk.b%06d\t1073741824\n", i
+             for (i = 29; i <= 38; i++) printf "chunk.b%06d\t19327352832\n", i }' > "$_TmpRoot/r1c.bytes"
+: > "$_TmpRoot/r1c.res"
+_Pts=""
+_D=0
+for _T in 0 300 600; do
+    _Pts="$_Pts $_T:$((_D * 1048576))"
+    samples "$_S" $_Pts
+    w2u_eta_pick parallel "$_T" "$_D" "$_TmpRoot/r1c.bytes" "$_TmpRoot/r1c.res" "$_S" 38 > /dev/null 2>&1
+    _N=0
+    while [ "$_N" -lt 14 ] && [ "$_D" -lt 28 ]; do
+        _D=$((_D + 1))
+        printf 'chunk.b%06d\t0\t1\n' "$_D" >> "$_TmpRoot/r1c.res"
+        _N=$((_N + 1))
+    done
+done
+t_assert_eq "3857|bytes" "$_Eta|$_EtaBasis" "R1c: Messchunks schnell, Bytes wachsen mit -> Restzeit nach Bytes"
+# R2: warm, aber Chunks werden fertig -> Chunk-Restzeit als Rueckfall.
+eta_reset
+_D=0
+for _T in 0 300 600 900; do
+    if [ "$_T" -ge 600 ]; then
+        samples "$_S" 600:0 900:153600
+    else
+        : > "$_S"
+    fi
+    w2u_eta_pick parallel "$_T" "$_D" "$_Tb100" "$_Rs" "$_S" 100 > /dev/null 2>&1
+    _D=$((_D + 10))
+done
+t_assert_eq "2100|chunks" "$_Eta|$_EtaBasis" "R2: Bytemessung warm -> Chunk-Restzeit"
+# R2b: warm, und der Chunk-Zaehler steht -> leer, NICHT "stockt" (das war #18).
+eta_reset
+for _T in 0 300 600 900; do
+    if [ "$_T" -ge 600 ]; then
+        samples "$_S" 600:0 900:153600
+    else
+        : > "$_S"
+    fi
+    w2u_eta_pick parallel "$_T" 0 "$_Tb100" "$_Rs" "$_S" 100 > /dev/null 2>&1
+done
+t_assert_eq "|bytes" "$_Eta|$_EtaBasis" "R2b: warm, 0 Chunks seit 10 min -> leer, kein stockt"
+# R3: langsames du (Abstand 40 min). Das Fenster haengt am juengsten Sample,
+# nicht an "jetzt" - sonst faellt das vorige heraus und es bleibt "warm".
+samples "$_S" 0:0 2400:2400000
+t_assert_eq "ok 1200 1000 bytes" "$(w2u_byte_eta "$_S" 4800 1200000 2>&1)" "R3: du alle 40 min -> trotzdem Restzeit"
+samples "$_S" 0:0 2400:2400000
+t_assert_eq "none - - -" "$(w2u_byte_eta "$_S" 6100 1200000 2>&1)" "R3: juengstes Sample aelter als 60 min -> none"
+# R4: Phasenwechsel waehrend des Herzschlags - w2u_status mit Phasen-Sperre
+# schreibt nichts, wenn die Phase inzwischen eine andere ist.
+_StatusFile="$_TmpRoot/st_r4"
+printf 'phase=parallel\nbytes_open=\n' > "$_StatusFile"
+_StatusOnlyPhase=neu-zuerst w2u_status "bytes_open=0" "eta=0" > /dev/null 2>&1
+_Rc=$?
+t_assert_eq "1|" "$_Rc|$(sed -n 's/^bytes_open=//p' "$_StatusFile")" "R4: Phase gewechselt -> rc 1, bytes_open bleibt leer"
+_StatusOnlyPhase=parallel w2u_status "bytes_open=5" > /dev/null 2>&1
+t_assert_eq "0|5" "$?|$(sed -n 's/^bytes_open=//p' "$_StatusFile")" "R4: gleiche Phase -> geschrieben"
+_StatusFile=""
+_Hb="$(sed -n '/^w2u_heartbeat_start()/,/^}/p' "$_Root/pull.sh")"
+t_assert_contains "$_Hb" '_StatusOnlyPhase="$_HbPhase"' "R4: Herzschlag schreibt nur in seine Phase"
 
 # ---- S14: du misst scheinbare Groesse ------------------------------------------
 mkdir -p "$_TmpRoot/app"
