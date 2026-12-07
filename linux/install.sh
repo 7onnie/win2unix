@@ -53,7 +53,13 @@ command -v python3 >/dev/null 2>&1 || die "python3 fehlt"
 python3 -c 'import curses' 2>/dev/null || die "python3 ohne curses-Modul"
 command -v rsync >/dev/null 2>&1 || die "rsync fehlt"
 if [ -z "$_Prefix" ]; then
-    rsync --help 2>&1 | grep -q -- '--chown' || die "rsync ohne --chown (GNU rsync >= 3.1 noetig)"
+    # Erst einlesen, dann suchen: "| grep -q" unter pipefail meldet bei SIGPIPE
+    # einen Fehlalarm (siehe w2u_rsync_has_chown in pull.sh).
+    _RsyncHelp="$(rsync --help 2>&1)" || true
+    case "$_RsyncHelp" in
+        *--chown*) : ;;
+        *) die "rsync ohne --chown (GNU rsync >= 3.1 noetig)" ;;
+    esac
 fi
 _Systemctl="$(command -v systemctl 2>/dev/null || echo /usr/bin/systemctl)"
 

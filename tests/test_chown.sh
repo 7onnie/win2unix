@@ -67,4 +67,33 @@ else
     t_skip "kein GNU chown - Symlink-Fall des Abschluss-chown nicht pruefbar"
 fi
 
+# Ernstfall 10.2.16.104 (04.12.): ein Neustart des Dienstes endete nach unter
+# einer Sekunde mit Exit 3 - "Einrichtungsfehler", der Dienst schaltete sich ab
+# und blieb drei Tage stehen. Ursache: "rsync --help | grep -q -- --chown" unter
+# pipefail. grep -q endet beim ersten Treffer, rsync schreibt weiter, stirbt an
+# SIGPIPE, die Pipeline meldet 141 - und das galt als "kennt --chown nicht".
+# Ein Hilfetext ueber dem Pipe-Puffer (64 KB) macht es reproduzierbar.
+_Stub="$_TmpRoot/rsync-viel-hilfe"
+cat > "$_Stub" <<'STUB'
+#!/bin/sh
+echo " --chown=USER:GROUP      simple username/groupname mapping"
+_I=0
+while [ "$_I" -lt 4000 ]; do
+    echo " --fuellzeile-$_I       Text, damit die Hilfe groesser als der Pipe-Puffer wird"
+    _I=$((_I + 1))
+done
+STUB
+chmod +x "$_Stub"
+_Rc=0
+( set -o pipefail; w2u_rsync_has_chown "$_Stub" ) || _Rc=$?
+t_assert_rc 0 "$_Rc" "lange Hilfe mit --chown in Zeile 1: erkannt, kein SIGPIPE-Fehlalarm unter pipefail"
+cat > "$_TmpRoot/rsync-ohne" <<'STUB'
+#!/bin/sh
+echo "openrsync: usage: ..."
+STUB
+chmod +x "$_TmpRoot/rsync-ohne"
+_Rc=0
+( set -o pipefail; w2u_rsync_has_chown "$_TmpRoot/rsync-ohne" ) || _Rc=$?
+t_assert_eq "1" "$_Rc" "Hilfe ohne --chown: nicht erkannt"
+
 t_summary
