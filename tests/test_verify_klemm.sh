@@ -356,6 +356,251 @@ w2u_verify_step 2>/dev/null
 t_assert_eq "sauber" "$_VerifyState" "Name mit # am Anfang an der 2038-Grenze: Ausnahme greift"
 t_assert_contains "$(cat "$_LogDir/verify-ausnahmen.log" 2>/dev/null)" "100Bild/3/#1 Brief.pdf	2147483647" "die Datei steht mit 2147483647 in der Ausnahmenliste"
 
+# ===========================================================================
+# Issue #23: VERZEICHNIS mit Datum ausserhalb des Ziel-Dateisystems.
+#
+# Verzeichnisse haben keine Pruefsumme. Eine ".d..t"-Zeile wird nur dann zur
+# Ausnahme, wenn (1) die Ziel-mtime genau auf einer Klemmgrenze liegt UND
+# (2) das per --list-only gelesene QUELLdatum wirklich ausserhalb des Bereichs
+# liegt, den diese Grenze markiert (Jahresebene, Grenzjahr selbst -> FAIL).
+# Mitte-Jahr-Zeitpunkte, damit keine Zeitzone das Jahr kippen kann.
+# ===========================================================================
+_Y1899=-2226225600
+_Y1900=-2194689600
+_Y1901=-2163153600
+_Y1950=-616852800
+_Y2038=2160216000
+_Y2039=2191752000
+_Y2100=4116744000
+_Y2200=7272417600
+_Dir="100Bild/3"
+
+# Wie fx_reset, aber ohne Datei-Kandidaten: Ziel ist eine exakte Kopie.
+fx_plain() {
+    fx_reset
+    "$_RealRsync" -rlt "$_SrcUrl/" "$_Dst/" >/dev/null 2>&1
+    : > "$_HiList"
+}
+
+# Ordner-mtime in Quelle und Ziel setzen (nach dem Kopieren, sonst zieht rsync
+# die Quell-mtime mit).
+fx_dir() {
+    set_mtime "$_Src/$1" "$2"
+    set_mtime "$_Dst/$1" "$3"
+}
+
+exc_lines() {
+    LC_ALL=C grep -c . "$_LogDir/verify-ausnahmen.log" 2>/dev/null || echo 0
+}
+
+# Vorbedingung: der Vergleich meldet die Ordnerzeile (nicht nur Dateien).
+fx_plain
+fx_dir "$_Dir" "$_Y1899" "$_Lo"
+t_assert_contains "$("$_RealRsync" -rlt -W -n -i "$_SrcUrl/" "$_Dst/")" ".d..t" "(#23) Vorbedingung: der Vergleich meldet die Ordnerzeile"
+
+# (o-a) Ordner Quelle 1899, Ziel -2147483648, Dateien gleich -> sauber
+fx_plain
+fx_dir "$_Dir" "$_Y1899" "$_Lo"
+w2u_verify_step 2>/dev/null
+t_assert_eq "sauber" "$_VerifyState" "(o-a) Ordner 1899 -> Ziel auf Untergrenze: Verify sauber"
+t_assert_eq "0" "$(wc -c < "$_LogDir/verify.log" | tr -d ' ')" "(o-a) verify.log ist leer"
+t_assert_eq "1" "$(exc_lines)" "(o-a) genau eine Ausnahme"
+t_assert_eq "$_Dir/	$_Lo	ordner" "$(cat "$_LogDir/verify-ausnahmen.log" 2>/dev/null)" "(o-a) Ausnahme als Ordner gekennzeichnet"
+_Out="$(w2u_report 2>&1)"; _Rc=$?
+t_assert_rc 0 "$_Rc" "(o-a) Bericht PASS-rc"
+t_assert_contains "$_Out" "Verify          : OK, 0 Datei(en) und 1 Ordner mit Datum ausserhalb des Ziel-Dateisystems" "(o-a) Bericht zaehlt den Ordner"
+t_assert_contains "$_Out" "ERGEBNIS: PASS" "(o-a) ERGEBNIS PASS"
+
+# Quelle 1900 (Grenze liegt im Dezember 1901): noch ausserhalb -> sauber
+fx_plain
+fx_dir "$_Dir" "$_Y1900" "$_Lo"
+w2u_verify_step 2>/dev/null
+t_assert_eq "sauber" "$_VerifyState" "(o-a2) Quelle 1900, Ziel Untergrenze -> sauber"
+
+# (o-b) Ziel-mtime NICHT auf der Grenze -> FAIL
+fx_plain
+fx_dir "$_Dir" "$_Y1899" 1000000000
+w2u_verify_step 2>/dev/null
+t_assert_eq "befunde" "$_VerifyState" "(o-b) Ordner-mtime am Ziel nicht auf der Grenze -> FAIL"
+t_assert_contains "$(cat "$_LogDir/verify.log")" "$_Dir/" "(o-b) die Ordnerzeile steht im verify.log"
+t_assert_eq "nein" "$([ -e "$_LogDir/verify-ausnahmen.log" ] && echo ja || echo nein)" "(o-b) keine Ausnahmenliste"
+fx_plain
+fx_dir "$_Dir" "$_Y1899" -2147483647
+w2u_verify_step 2>/dev/null
+t_assert_eq "befunde" "$_VerifyState" "(o-b2) eine Sekunde neben der Grenze -> FAIL"
+
+# (o-c) Ziel auf der Grenze, Quelle INNERHALB des Bereichs -> FAIL
+for _Case in "1950:$_Y1950" "1901:$_Y1901" "2100:$_Y2100"; do
+    fx_plain
+    fx_dir "$_Dir" "${_Case#*:}" "$_Lo"
+    w2u_verify_step 2>/dev/null
+    t_assert_eq "befunde" "$_VerifyState" "(o-c) Ziel Untergrenze, Quelle ${_Case%%:*} -> FAIL"
+    t_assert_eq "nein" "$([ -e "$_LogDir/verify-ausnahmen.log" ] && echo ja || echo nein)" "(o-c) Quelle ${_Case%%:*}: keine Ausnahmenliste"
+done
+
+# 2038-Grenze (echt auf APFS): Quelle 2039 -> sauber, Quelle 2038 -> FAIL
+fx_plain
+fx_dir "$_Dir" "$_Y2039" 2147483647
+w2u_verify_step 2>/dev/null
+t_assert_eq "sauber" "$_VerifyState" "(o-c) Ziel 2147483647, Quelle 2039 -> sauber"
+t_assert_eq "$_Dir/	2147483647	ordner" "$(cat "$_LogDir/verify-ausnahmen.log" 2>/dev/null)" "(o-c) 2038-Grenze in der Ausnahmenliste"
+fx_plain
+fx_dir "$_Dir" "$_Y2038" 2147483647
+w2u_verify_step 2>/dev/null
+t_assert_eq "befunde" "$_VerifyState" "(o-c) Ziel 2147483647, Quelle 2038 (Grenzjahr) -> FAIL"
+fx_plain
+fx_dir "$_Dir" "$_Y1899" 2147483647
+w2u_verify_step 2>/dev/null
+t_assert_eq "befunde" "$_VerifyState" "(o-c) Ziel 2147483647, Quelle 1899 (falsche Grenze) -> FAIL"
+
+# (o-d) Mischfall: 8 Datei- und 1 Ordner-Ausnahme -> sauber
+fx_reset
+fx_dir "$_Dir" "$_Y1899" "$_Lo"
+w2u_verify_step 2>/dev/null
+t_assert_eq "sauber" "$_VerifyState" "(o-d) 8 Datei- + 1 Ordner-Ausnahme -> sauber"
+t_assert_eq "9" "$(exc_lines)" "(o-d) 9 Ausnahmen"
+t_assert_eq "1" "$(LC_ALL=C grep -c '	ordner$' "$_LogDir/verify-ausnahmen.log" 2>/dev/null || echo 0)" "(o-d) genau eine als Ordner gekennzeichnet"
+t_assert_contains "$(cat "$_LogDir/verify-ausnahmen.log" 2>/dev/null)" "100Bild/3/000063X1.PDF	$_Lo" "(o-d) Datei-Ausnahme unveraendert"
+t_assert_eq "0" "$(LC_ALL=C grep -ic 'pdf	.*	' "$_LogDir/verify-ausnahmen.log" 2>/dev/null)" "(o-d) Dateien ohne Ordner-Kennzeichnung"
+_Out="$(w2u_report 2>&1)"; _Rc=$?
+t_assert_rc 0 "$_Rc" "(o-d) Bericht PASS-rc"
+t_assert_contains "$_Out" "Verify          : OK, 8 Datei(en) und 1 Ordner mit Datum ausserhalb des Ziel-Dateisystems" "(o-d) Bericht zaehlt Dateien und Ordner getrennt"
+
+# (o-e) Ordner-Ausnahme + echte Dateiabweichung -> FAIL
+fx_plain
+fx_dir "$_Dir" "$_Y1899" "$_Lo"
+set_mtime "$_Dst/499Bild/0/0001KX0G.pdf" 1234567890
+w2u_verify_step 2>/dev/null
+t_assert_eq "befunde" "$_VerifyState" "(o-e) Ordner-Ausnahme + echte Dateiabweichung -> FAIL"
+t_assert_contains "$(cat "$_LogDir/verify.log")" "499Bild/0/0001KX0G.pdf" "(o-e) die echte Abweichung steht im verify.log"
+t_assert_contains "$(cat "$_LogDir/verify.log")" "$_Dir/" "(o-e) die Ordnerzeile bleibt als Befund stehen"
+# ... und neben einer Groessenzeile
+fx_plain
+fx_dir "$_Dir" "$_Y1899" "$_Lo"
+printf 'ganz anderer, laengerer Inhalt\n' > "$_Dst/499Bild/0/0001KX0G.pdf"
+w2u_verify_step 2>/dev/null
+t_assert_eq "befunde" "$_VerifyState" "(o-e) Ordner-Ausnahme + Groessenzeile -> FAIL"
+# Wurzelzeile allein bleibt gefiltert, eine Ordnerzeile mit anderen Flags
+# (Rechte) ist kein Kandidat.
+fx_plain
+fx_dir "$_Dir" "$_Y1899" "$_Lo"
+set_mtime "$_Dst" 1000000000
+w2u_verify_step 2>/dev/null
+t_assert_eq "sauber" "$_VerifyState" "(o-e) abweichende Wurzel-mtime neben der Ordner-Ausnahme -> sauber"
+
+# (o-f) --list-only der Quelle scheitert oder liefert Unbrauchbares -> FAIL.
+#       Die Attrappe greift nur beim Quelldatum-Listing (--list-only mit
+#       --files-from), nicht beim Dateizahl-Listing des Berichts.
+_FakeL="$_TmpDir/fakebinL"; mkdir -p "$_FakeL"
+cat > "$_FakeL/rsync" <<EOF
+#!/usr/bin/env bash
+_L=0; _F=0; _C=0
+for _A in "\$@"; do
+    case "\$_A" in
+        --list-only) _L=1 ;;
+        --files-from=*) _F=1 ;;
+        -c) _C=1 ;;
+    esac
+done
+_Mode="\$(cat "$_FakeL/mode")"
+if [ "\$_L" = 1 ] && [ "\$_F" = 1 ]; then
+    printf '%s\n' "\$@" > "$_FakeL/l.args"
+    printf 'TZ=%s LC_ALL=%s\n' "\${TZ:-}" "\${LC_ALL:-}" > "$_FakeL/l.env"
+    case "\$_Mode" in
+        rc23) "$_RealRsync" "\$@"; exit 23 ;;
+        rc23leer) echo "rsync: link_stat failed" >&2; exit 23 ;;
+        leer) exit 0 ;;
+        ohneordner) "$_RealRsync" "\$@" | grep -v ' $_Dir\$'; exit 0 ;;
+        doppelt) _O="\$("$_RealRsync" "\$@")"; printf '%s\n' "\$_O"; printf '%s\n' "\$_O" | grep ' $_Dir\$'; exit 0 ;;
+        datei) "$_RealRsync" "\$@" | sed 's#^d\(.* $_Dir\)\$#-\1#'; exit 0 ;;
+        fremd) "$_RealRsync" "\$@"; printf 'irgendein Text\n'; exit 0 ;;
+        kaputt) "$_RealRsync" "\$@" | sed 's#[0-9]*/\([0-9][0-9]/[0-9][0-9] [0-9:]* $_Dir\)\$#xx/\1#'; exit 0 ;;
+        jahr*) "$_RealRsync" "\$@" | sed "s#[0-9]*/\([0-9][0-9]/[0-9][0-9] [0-9:]* $_Dir\)\\\$#\${_Mode#jahr}/\1#"; exit 0 ;;
+    esac
+fi
+if [ "\$_C" = 1 ]; then
+    case "\$_Mode" in
+        cs_ohnedir) "$_RealRsync" "\$@" | grep -v '^\.d\.\.t[.]* $_Dir/\$'; exit 0 ;;
+        cs_alsdatei) "$_RealRsync" "\$@" | sed 's#^\.d\(\.\.t[.]* $_Dir/\)\$#.f\1#'; exit 0 ;;
+    esac
+fi
+exec "$_RealRsync" "\$@"
+EOF
+chmod +x "$_FakeL/rsync"
+_RsyncBin="$_FakeL/rsync"
+
+# Gegenprobe: die Attrappe im Durchlauf aendert nichts.
+printf 'durch\n' > "$_FakeL/mode"
+fx_plain
+fx_dir "$_Dir" "$_Y1899" "$_Lo"
+rm -f "$_FakeL/l.args" "$_FakeL/l.env"
+w2u_verify_step 2>/dev/null
+t_assert_eq "sauber" "$_VerifyState" "(o-f) Attrappe im Durchlauf: sauber"
+t_assert_eq "ja" "$([ -e "$_FakeL/l.args" ] && echo ja || echo nein)" "(o-f) das Quelldatum wird per --list-only gelesen"
+t_assert_eq "TZ=UTC LC_ALL=C" "$(cat "$_FakeL/l.env" 2>/dev/null)" "(o-f) --list-only laeuft mit TZ=UTC und LC_ALL=C"
+t_assert_eq "1" "$(grep -cx -- "--timeout=$_RsyncTimeout" "$_FakeL/l.args" 2>/dev/null || echo 0)" "(o-f) --list-only traegt --timeout"
+_XProto="--protocol=30"
+fx_plain
+fx_dir "$_Dir" "$_Y1899" "$_Lo"
+w2u_verify_step 2>/dev/null
+t_assert_eq "sauber" "$_VerifyState" "(o-f) mit --protocol=30 sauber"
+t_assert_eq "1" "$(grep -cx -- '--protocol=30' "$_FakeL/l.args" 2>/dev/null || echo 0)" "(o-f) --list-only traegt --protocol=30"
+_XProto=""
+# Nur Datei-Kandidaten: kein Quelldatum-Listing noetig.
+fx_reset
+rm -f "$_FakeL/l.args"
+w2u_verify_step 2>/dev/null
+t_assert_eq "sauber" "$_VerifyState" "(o-f) nur Dateien: sauber"
+t_assert_eq "nein" "$([ -e "$_FakeL/l.args" ] && echo ja || echo nein)" "(o-f) nur Dateien: kein --list-only"
+
+for _M in rc23 rc23leer leer ohneordner doppelt datei fremd kaputt jahr1950 jahr1901 cs_ohnedir cs_alsdatei; do
+    fx_plain
+    fx_dir "$_Dir" "$_Y1899" "$_Lo"
+    printf '%s\n' "$_M" > "$_FakeL/mode"
+    w2u_verify_step 2>/dev/null
+    t_assert_eq "befunde" "$_VerifyState" "(o-f) '$_M' -> FAIL"
+    t_assert_eq "nein" "$([ -e "$_LogDir/verify-ausnahmen.log" ] && echo ja || echo nein)" "(o-f) '$_M': keine Ausnahmenliste"
+    t_assert_contains "$(cat "$_LogDir/verify.log")" "$_Dir/" "(o-f) '$_M': die Ordnerzeile bleibt als Befund"
+done
+
+# Obergrenze 15032385535 (APFS kann sie nicht, Attrappe w2u_mtime liefert sie;
+# das Quelljahr setzt die --list-only-Attrappe): 2447 -> sauber, 2446 -> FAIL.
+for _Case in "jahr2447:sauber" "jahr2446:befunde" "durch:befunde"; do
+    fx_plain
+    fx_dir "$_Dir" "$_Y2200" 9000000000
+    printf '%s\n' "$_Dst/$_Dir" >> "$_HiList"
+    printf '%s\n' "${_Case%%:*}" > "$_FakeL/mode"
+    w2u_verify_step 2>/dev/null
+    t_assert_eq "${_Case#*:}" "$_VerifyState" "(o-c) Ziel 15032385535, Quelle '${_Case%%:*}' -> ${_Case#*:}"
+done
+t_assert_eq "$_Dir/	$_Hi	ordner" "$(fx_plain; fx_dir "$_Dir" "$_Y2200" 9000000000; printf '%s\n' "$_Dst/$_Dir" >> "$_HiList"; printf 'jahr2447\n' > "$_FakeL/mode"; w2u_verify_step >/dev/null 2>&1; cat "$_LogDir/verify-ausnahmen.log" 2>/dev/null)" "(o-c) Obergrenze in der Ausnahmenliste"
+_RsyncBin="$_RealRsync"
+
+# (o-g) Ordnernamen mit Leerzeichen, Umlaut und Glob-Zeichen; daneben ein
+#       Geschwister "1", auf das ein ungeschuetztes "[1]" passen wuerde
+#       (der Daemon expandiert Globs - nachgemessen).
+for _Loc in en_US.UTF-8 C; do
+    fx_plain
+    mkdir -p "$_Src/Ärzte Brief/[1]" "$_Src/Ärzte Brief/1"
+    "$_RealRsync" -rlt "$_SrcUrl/" "$_Dst/" >/dev/null 2>&1
+    fx_dir "Ärzte Brief/[1]" "$_Y1899" "$_Lo"
+    fx_dir "Ärzte Brief" "$_Y1899" "$_Lo"
+    LC_ALL="$_Loc" w2u_verify_step 2>/dev/null
+    t_assert_eq "sauber" "$_VerifyState" "(o-g) Umlaut/Leerzeichen/Glob, LC_ALL=$_Loc: sauber"
+    t_assert_eq "2" "$(exc_lines)" "(o-g) LC_ALL=$_Loc: 2 Ordner-Ausnahmen"
+    t_assert_contains "$(cat "$_LogDir/verify-ausnahmen.log" 2>/dev/null)" "Ärzte Brief/[1]/	$_Lo	ordner" "(o-g) LC_ALL=$_Loc: Name im Klartext, gekennzeichnet"
+    # Das Geschwister "1" ist innerhalb des Bereichs: "[1]" auf 1950 -> FAIL,
+    # auch wenn ein Glob "1" (Datum heute) treffen koennte.
+    fx_dir "Ärzte Brief/[1]" "$_Y1950" "$_Lo"
+    LC_ALL="$_Loc" w2u_verify_step 2>/dev/null
+    t_assert_eq "befunde" "$_VerifyState" "(o-g) LC_ALL=$_Loc: '[1]' mit Quelle 1950 -> FAIL"
+    # und umgekehrt: das Geschwister "1" (selbst eine echte Ausnahme, 1899)
+    # darf "[1]" (Quelle 1950) nicht freisprechen
+    fx_dir "Ärzte Brief/1" "$_Y1899" "$_Lo"
+    LC_ALL="$_Loc" w2u_verify_step 2>/dev/null
+    t_assert_eq "befunde" "$_VerifyState" "(o-g) LC_ALL=$_Loc: Geschwister '1' mit 1899 spricht '[1]' nicht frei"
+done
+
 # ---------------------------------------------------------------------------
 # Ende-zu-Ende ueber main(): "pull.sh --verify-only" als eigener Prozess (ohne
 # Attrappe - also nur die echt gesetzte Untergrenze). Exit 0, Hinweis im
