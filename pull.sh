@@ -285,8 +285,8 @@ w2u_parse_listing() {
 # selben Verzeichnis, dann mv - die TUI liest nie eine halbe Datei.
 # Zeilenumbrueche in Werten werden zu Leerzeichen (eine Zeile = ein Schluessel).
 # Testhaken: W2U_STATUS_TRACE bekommt jeden Phasenwechsel angehaengt, die
-# Datei "$W2U_STATUS_TRACE.kv" zusaetzlich phase, bytes_total, eta_basis und
-# kb_dst_at als key=value (Issue #18) - in der Reihenfolge des Schreibens.
+# Datei "$W2U_STATUS_TRACE.kv" zusaetzlich phase, bytes_total, bytes_open,
+# eta_basis und kb_dst_at als key=value (Issue #18) - in der Reihenfolge des Schreibens.
 w2u_status() {
     [ -n "$_StatusFile" ] || return 0
     local _Tmp _Pair _Keys="|" _Line _Key _Lk="${_StatusFile}.lk" _Try=0 _Locked=0
@@ -342,7 +342,7 @@ w2u_status() {
                 phase=*) printf '%s\n' "${_Pair#phase=}" >> "$W2U_STATUS_TRACE" ;;
             esac
             case "$_Pair" in
-                phase=*|bytes_total=*|eta_basis=*|kb_dst_at=*)
+                phase=*|bytes_total=*|bytes_open=*|eta_basis=*|kb_dst_at=*)
                     printf '%s\n' "$_Pair" >> "$W2U_STATUS_TRACE.kv"
                     ;;
             esac
@@ -720,6 +720,7 @@ w2u_du_start() {
             echo "$_DuChild" > "$_TmpDir/du.pid"
             wait "$_DuChild"
             _DuChild=""
+            rm -f "$_TmpDir/du.pid"
             _T1="$(date +%s)"
             _Kb="$(awk 'NR == 1 { print $1 }' "$_TmpDir/du.out" 2>/dev/null)"
             case "$_Kb" in
@@ -3386,7 +3387,7 @@ w2u_newfirst() {
     _Cut="$(w2u_cutoff_date "$_NewDays")"
     # bytes_total bei JEDEM Phasenwechsel neu setzen (Issue #18), sonst sickert
     # ein alter Wert in die naechste Phase.
-    w2u_status "phase=neu-zuerst" "bytes_total="
+    w2u_status "phase=neu-zuerst" "bytes_total=" "bytes_open=" "eta=" "eta_basis=" "rate_kbs="
     rm -f "$_TmpDir/newchunks.bytes"
     w2u_log "neue Dateien zuerst: alles ab $_Cut (letzte $_NewDays Tage) - liste die Quelle"
     _Args=( -r --list-only "--timeout=$_RsyncTimeout" )
@@ -4357,8 +4358,10 @@ main() {
         if [ -s "$_TmpDir/chunks.bytes" ]; then
             _BytesTotal="$(awk -F '\t' '{ s += $2 } END { printf "%.0f", s }' "$_TmpDir/chunks.bytes")" || _BytesTotal=""
         fi
+        # Restzeit-Felder des Vorlaufs leeren: ein bytes_open=0 von dort zeigte
+        # sonst bis zum naechsten Herzschlag "100%".
         w2u_status "phase=parallel" "chunks_total=$(grep -c . "$_TmpDir/chunks.list" || true)" "chunks_done=0" \
-            "bytes_total=$_BytesTotal"
+            "bytes_total=$_BytesTotal" "bytes_open=" "eta=" "eta_basis=" "rate_kbs="
         w2u_log "parallele Phase: $_ParSrc/ -> $_ParDst/ (Praefix '${_SrcPrefix:-<keiner>}')"
         # Zwei Messpunkte um die ganze Phase. Sie kosten je ein "du -sk" (dieselbe
         # Funktion, die die Auto-Messung ohnehin benutzt) und sind die Grundlage
@@ -4387,7 +4390,7 @@ main() {
 
     # Restzeit-Felder der Chunk-Phasen leeren (Issue #18): Sweep und Verify
     # haben keine, und ein stehengebliebenes bytes_open zeigte sonst Prozent.
-    w2u_status "phase=sweep" "bytes_total=" "bytes_open=" "eta_basis=" "rate_kbs="
+    w2u_status "phase=sweep" "bytes_open=" "eta_basis=" "rate_kbs="
     w2u_log "Sweep-Pass"
     _Rc=0
     w2u_sweep >> "$_LogDir/sweep.log" 2>&1 || _Rc=$?

@@ -376,7 +376,8 @@ esac
 exec "$D_Bin" "\$@"
 EOF
 chmod +x "$_TmpRoot/slow"
-_Z="$_TmpRoot/zielordner_eta18"
+_ZName="zielordner_eta18_$$"
+_Z="$_TmpRoot/$_ZName"
 mkdir -p "$_Z"
 _St="$_TmpRoot/st"
 _Tr="$_TmpRoot/trace"
@@ -399,6 +400,11 @@ _N5="$(awk -F '=' '
     END { printf "%s %s", (("neu-zuerst" in seen) ? "neu" : "-"), (("parallel" in seen) ? "par" : "-") }
 ' "$_Kv" 2>/dev/null)"
 t_assert_eq "neu par" "$_N5" "N5: bytes_total im Vorlauf gesetzt und bei phase=parallel neu gesetzt"
+_Par="$(awk '$0 == "phase=parallel" { p = NR } p && NR > p && NR <= p + 3 && $0 == "bytes_open=" { print "leer"; exit }' "$_Kv" 2>/dev/null)"
+t_assert_eq "leer" "$_Par" "phase=parallel leert bytes_open des Vorlaufs (sonst 100% bis zum naechsten Takt)"
+_Bf="$(sed -n 's/^bytes_total=//p' "$_St" | tail -n 1)"
+[ -n "$_Bf" ] && [ "$_Bf" -gt 0 ] 2>/dev/null && _Ok=ja || _Ok=nein
+t_assert_eq "ja" "$_Ok" "Integration: bytes_total > 0 nach PASS (bekam ${_Bf:-leer})"
 _Basis="$(sed -n 's/^eta_basis=//p' "$_Kv" 2>/dev/null | grep -E '^(bytes|bytes-bloecke|prueft|chunks)$' | head -n 1)"
 [ -n "$_Basis" ] && _Ok=ja || _Ok=nein
 t_assert_eq "ja" "$_Ok" "Integration: eta_basis hatte waehrend des Laufs einen Wert (${_Basis:-keiner})"
@@ -406,15 +412,73 @@ _At="$(sed -n 's/^kb_dst_at=//p' "$_Kv" 2>/dev/null | grep -E '^[0-9]+$' | head 
 [ -n "$_At" ] && _Ok=ja || _Ok=nein
 t_assert_eq "ja" "$_Ok" "Integration: kb_dst_at kam aus dem du-Takt (${_At:-nie})"
 # Keine Waise: kein Prozess mehr, dessen argv das Ziel enthaelt (du traegt es).
+# Zielname mit $$: kein fremder Prozess (etwa die aufrufende Shell) passt darauf.
 _W=0
 _Orph=1
 while [ "$_W" -lt 10 ]; do
     ps -A -o args= > "$_TmpRoot/ps.txt" 2>/dev/null
-    _Orph="$(grep -c "zielordner_eta18" "$_TmpRoot/ps.txt")" || _Orph=0
+    _Orph="$(grep -c "$_ZName" "$_TmpRoot/ps.txt")" || _Orph=0
     [ "$_Orph" -eq 0 ] && break
     sleep 0.5
     _W=$((_W + 1))
 done
 t_assert_eq "0" "$_Orph" "Integration: keine du-Waise nach dem Ende"
+
+# ---- Keine du-Waise bei Abbruch mitten in einem langen du -----------------------
+# Ein du, das am Ziel haengt (Millionen Dateien): Attrappe, die bei scheinbarer
+# Groesse auf dem Testziel schlaeft und sonst das echte du ruft. Ihr argv traegt
+# das Ziel - laeuft sie nach dem Ende noch, ist sie eine Waise.
+_RealDu="$(command -v du)"
+mkdir -p "$_TmpRoot/hangdu"
+cat > "$_TmpRoot/hangdu/du" <<EOF
+#!/bin/bash
+_App=""
+_Tgt=""
+for _A in "\$@"; do
+    case "\$_A" in
+        --apparent-size|-A|-*A*) _App=1 ;;
+    esac
+    case "\$_A" in
+        *zielordner_haenger*) _Tgt=1 ;;
+    esac
+done
+if [ -n "\$_App" ] && [ -n "\$_Tgt" ]; then
+    sleep 300
+    exit 0
+fi
+exec "$_RealDu" "\$@"
+EOF
+chmod +x "$_TmpRoot/hangdu/du"
+_HName="zielordner_haenger_$$"
+_Z="$_TmpRoot/$_HName"
+mkdir -p "$_Z"
+PATH="$_TmpRoot/hangdu:$PATH" W2U_HEARTBEAT_SECS=1 W2U_DU_PAUSE=1 bash "$_Root/pull.sh" --rsync "$_TmpRoot/slow" --jobs 1 \
+    --status-file "$_TmpRoot/st_h" "$D_Url/A/NAME" "$_Z" > "$_TmpRoot/out_h" 2>&1 &
+_Pid=$!
+_W=0
+while kill -0 "$_Pid" 2>/dev/null && [ "$_W" -lt 120 ]; do
+    if [ "$(sed -n 's/^phase=//p' "$_TmpRoot/st_h" 2>/dev/null | tail -n 1)" = "parallel" ]; then
+        break
+    fi
+    sleep 0.5
+    _W=$((_W + 1))
+done
+ps -A -o args= > "$_TmpRoot/ps_h1.txt" 2>/dev/null
+_Hang="$(grep -c "hangdu/du .*$_HName" "$_TmpRoot/ps_h1.txt")" || _Hang=0
+[ "$_Hang" -ge 1 ] && _Ok=ja || _Ok=nein
+t_assert_eq "ja" "$_Ok" "Abbruch: das haengende du laeuft vor dem Signal (sonst prueft der Test nichts)"
+kill -TERM "$_Pid" 2>/dev/null
+wait "$_Pid" 2>/dev/null
+_W=0
+_Orph=1
+while [ "$_W" -lt 10 ]; do
+    ps -A -o args= > "$_TmpRoot/ps_h2.txt" 2>/dev/null
+    _Orph="$(grep -c "$_HName" "$_TmpRoot/ps_h2.txt")" || _Orph=0
+    [ "$_Orph" -eq 0 ] && break
+    sleep 0.5
+    _W=$((_W + 1))
+done
+t_assert_eq "0" "$_Orph" "Abbruch per TERM: kein du laeuft weiter"
+pkill -f "$_HName" 2>/dev/null || true
 
 t_summary
