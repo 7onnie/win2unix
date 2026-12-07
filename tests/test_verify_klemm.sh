@@ -409,6 +409,12 @@ t_assert_eq "$_Dir/	$_Lo	ordner" "$(cat "$_LogDir/verify-ausnahmen.log" 2>/dev/n
 _Out="$(w2u_report 2>&1)"; _Rc=$?
 t_assert_rc 0 "$_Rc" "(o-a) Bericht PASS-rc"
 t_assert_contains "$_Out" "Verify          : OK, 0 Datei(en) und 1 Ordner mit Datum ausserhalb des Ziel-Dateisystems" "(o-a) Bericht zaehlt den Ordner"
+# Nur Ordner: keine Pruefsummen-Bestaetigung fuer Dateien behaupten, die es nicht gibt.
+t_assert_contains "$_Out" "(Ordner per Quelldatum geprueft), siehe verify-ausnahmen.log" "(o-a) nur Ordner: Bericht nennt nur die Quelldatum-Pruefung"
+t_assert_eq "0" "$(printf '%s\n' "$_Out" | grep -c 'Dateien per Pruefsumme')" "(o-a) nur Ordner: keine Pruefsummen-Aussage im Bericht"
+_Err="$(w2u_verify_step 2>&1 >/dev/null)"
+t_assert_contains "$_Err" "1 Ordner mit Klemmdatum" "(o-a) nur Ordner: Logzeile nennt den Ordner"
+t_assert_eq "0" "$(printf '%s\n' "$_Err" | grep -c 'Pruefsumme')" "(o-a) nur Ordner: keine Pruefsummen-Aussage im Log"
 t_assert_contains "$_Out" "ERGEBNIS: PASS" "(o-a) ERGEBNIS PASS"
 
 # Quelle 1900 (Grenze liegt im Dezember 1901): noch ausserhalb -> sauber
@@ -509,6 +515,7 @@ if [ "\$_L" = 1 ] && [ "\$_F" = 1 ]; then
     case "\$_Mode" in
         rc23) "$_RealRsync" "\$@"; exit 23 ;;
         rc23leer) echo "rsync: link_stat failed" >&2; exit 23 ;;
+        nurcntrl) printf 'drwxr-xr-x             64 1899/01/01 00:00:00 a\\#001b\n'; exit 0 ;;
         leer) exit 0 ;;
         ohneordner) "$_RealRsync" "\$@" | grep -v ' $_Dir\$'; exit 0 ;;
         doppelt) _O="\$("$_RealRsync" "\$@")"; printf '%s\n' "\$_O"; printf '%s\n' "\$_O" | grep ' $_Dir\$'; exit 0 ;;
@@ -553,7 +560,7 @@ w2u_verify_step 2>/dev/null
 t_assert_eq "sauber" "$_VerifyState" "(o-f) nur Dateien: sauber"
 t_assert_eq "nein" "$([ -e "$_FakeL/l.args" ] && echo ja || echo nein)" "(o-f) nur Dateien: kein --list-only"
 
-for _M in rc23 rc23leer leer ohneordner doppelt datei fremd kaputt jahr1950 jahr1901 cs_ohnedir cs_alsdatei; do
+for _M in rc23 rc23leer leer nurcntrl ohneordner doppelt datei fremd kaputt jahr1950 jahr1901 cs_ohnedir cs_alsdatei; do
     fx_plain
     fx_dir "$_Dir" "$_Y1899" "$_Lo"
     printf '%s\n' "$_M" > "$_FakeL/mode"
@@ -562,6 +569,17 @@ for _M in rc23 rc23leer leer ohneordner doppelt datei fremd kaputt jahr1950 jahr
     t_assert_eq "nein" "$([ -e "$_LogDir/verify-ausnahmen.log" ] && echo ja || echo nein)" "(o-f) '$_M': keine Ausnahmenliste"
     t_assert_contains "$(cat "$_LogDir/verify.log")" "$_Dir/" "(o-f) '$_M': die Ordnerzeile bleibt als Befund"
 done
+# Jeder Abbruch der Quelldatum-Pruefung nennt einen Grund im verify.log, und
+# bei rc != 0 die ersten Zeilen der rsync-Fehlerausgabe (Diagnose auf .104
+# ohne Nachlauf per TeamViewer).
+for _M in nurcntrl rc23leer; do
+    fx_plain
+    fx_dir "$_Dir" "$_Y1899" "$_Lo"
+    printf '%s\n' "$_M" > "$_FakeL/mode"
+    w2u_verify_step 2>/dev/null
+    t_assert_contains "$(cat "$_LogDir/verify.log")" "VERIFY: Quelldatum der Ordner mit Klemmdatum" "(o-f) '$_M': Grund steht im verify.log"
+done
+t_assert_contains "$(cat "$_LogDir/verify.log")" "rsync: link_stat failed" "(o-f) 'rc23leer': rsync-Fehlerausgabe steht im verify.log"
 
 # Obergrenze 15032385535 (APFS kann sie nicht, Attrappe w2u_mtime liefert sie;
 # das Quelljahr setzt die --list-only-Attrappe): 2447 -> sauber, 2446 -> FAIL.
