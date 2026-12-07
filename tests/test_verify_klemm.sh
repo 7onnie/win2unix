@@ -344,4 +344,20 @@ w2u_verify_step 2>/dev/null
 t_assert_eq "sauber" "$_VerifyState" "Name mit # am Anfang an der 2038-Grenze: Ausnahme greift"
 t_assert_contains "$(cat "$_LogDir/verify-ausnahmen.log" 2>/dev/null)" "100Bild/3/#1 Brief.pdf	2147483647" "die Datei steht mit 2147483647 in der Ausnahmenliste"
 
+# ---------------------------------------------------------------------------
+# Ende-zu-Ende ueber main(): "pull.sh --verify-only" als eigener Prozess (ohne
+# Attrappe - also nur die echt gesetzte Untergrenze). Exit 0, Hinweis im
+# Bericht, und die Ausnahmenliste ueberlebt das Aufraeumen nach PASS.
+# ---------------------------------------------------------------------------
+fx_reset
+while IFS="$(printf '\t')" read -r _P _D _K; do
+    [ "$_K" = "hi" ] && set_mtime "$_Dst/$_P" "$_D"
+done < "$_Fixture"
+_E2eLog="$_TmpDir/e2e-logs"
+_Out="$(bash "$_Root/pull.sh" --verify-only --rsync "$_RealRsync" --log-dir "$_E2eLog" --name "$(basename "$_Dst")" "$_SrcUrl" "$(dirname "$_Dst")" 2>&1)"; _Rc=$?
+t_assert_rc 0 "$_Rc" "e2e: pull.sh --verify-only mit 5 Klemmdaten endet mit 0"
+t_assert_contains "$_Out" "Verify          : OK, 5 Datei(en) mit Datum ausserhalb des Ziel-Dateisystems" "e2e: Bericht nennt die 5 Ausnahmen"
+t_assert_contains "$_Out" "ERGEBNIS: PASS" "e2e: ERGEBNIS PASS"
+t_assert_eq "5" "$(LC_ALL=C grep -c . "$_E2eLog/verify-ausnahmen.log" 2>/dev/null || echo 0)" "e2e: verify-ausnahmen.log bleibt nach PASS liegen"
+
 t_summary
