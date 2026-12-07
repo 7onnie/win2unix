@@ -213,6 +213,7 @@ for _A in "\$@"; do
     if [ "\$_A" = "-c" ]; then
         case "\$(cat "$_Fake/mode")" in
             rc23) echo "rsync: link_stat failed" >&2; exit 23 ;;
+            rc23voll) "$_RealRsync" "\$@" 2>/dev/null; exit 23 ;;
             leer) exit 0 ;;
             halb) "$_RealRsync" "\$@" | head -n 3; exit 0 ;;
             doppelt) _O="\$("$_RealRsync" "\$@")"; printf '%s\n%s\n' "\$_O" "\$(printf '%s\n' "\$_O" | head -n 1)"; exit 0 ;;
@@ -225,7 +226,7 @@ exec "$_RealRsync" "\$@"
 EOF
 chmod +x "$_Fake/rsync"
 _RsyncBin="$_Fake/rsync"
-for _M in rc23 leer halb doppelt fremd gt; do
+for _M in rc23 rc23voll leer halb doppelt fremd gt; do
     fx_reset
     printf '%s\n' "$_M" > "$_Fake/mode"
     w2u_verify_step 2>/dev/null
@@ -253,6 +254,17 @@ t_assert_eq "sauber" "$_VerifyState" "mit --protocol=30 weiterhin sauber"
 t_assert_eq "1" "$(grep -cx -- '--protocol=30' "$_Fake/c.args" 2>/dev/null || echo 0)" "der Pruefsummenlauf traegt --protocol=30"
 t_assert_eq "1" "$(grep -cx -- "--timeout=$_RsyncTimeout" "$_Fake/c.args" 2>/dev/null || echo 0)" "der Pruefsummenlauf traegt --timeout"
 _XProto=""
+
+# Eine Zeile, die KEINE reine Zeitzeile ist, beendet die Pruefung sofort: kein
+# Pruefsummenlauf, denn der Lauf ist ohnehin FAIL. Faengt ein gelockertes
+# Flag-Muster, das sonst erst die zweite Absicherung abfinge.
+fx_reset
+printf 'ganz anderer, laengerer Inhalt\n' > "$_Dst/100Bild/3/000063X1.PDF"
+set_mtime "$_Dst/100Bild/3/000063X1.PDF" "$_Lo"
+rm -f "$_Fake/c.args"
+w2u_verify_step 2>/dev/null
+t_assert_eq "befunde" "$_VerifyState" "(c2) >f.st neben 7 Kandidaten -> FAIL"
+t_assert_eq "nein" "$([ -e "$_Fake/c.args" ] && echo ja || echo nein)" "(c2) bei einer Groessenzeile startet KEIN Pruefsummenlauf"
 _RsyncBin="$_RealRsync"
 
 # ---------------------------------------------------------------------------
