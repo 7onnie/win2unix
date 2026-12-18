@@ -36,6 +36,8 @@
 #                w2u_count_local                Dateizahl am Ziel
 #                w2u_name_diff                  Namensvergleich bei Differenz
 #                w2u_report                     PASS/FAIL - das ganze Urteil
+#   Quelle aus   w2u_parse_idle / w2u_close_date  Selbstabschaltung der Windows-
+#                w2u_src_idle_probe               Quelle (Issue #24), nur Anzeige
 #   Steuern      w2u_take_arg                   Optionswert sicher holen
 #                w2u_einstroemig                Umschalten auf EINEN Strom
 #                w2u_parse_args                 CLI, Zielpfad-Semantik, Verbote
@@ -166,6 +168,8 @@ _StatusReady=0        # 1, sobald sie angelegt ist (w2u_die schreibt erst dann)
 _Parsing=0            # 1 waehrend w2u_parse_args -> w2u_die endet mit Exit 3
 _HbPid=""             # Hintergrund-Herzschlag, der Fortschritt nachtraegt
 _DuPid=""             # Hintergrund-du-Takt fuer die Byte-Restzeit (Issue #18)
+_SrcIdleDays=""       # Issue #24: Frist der Windows-Quelle in Tagen ([w2u-idle=Nd])
+_SrcSeen=""           # Issue #24: Epoch der letzten erfolgreichen Modulliste
 _DuApp=""             # du-Schreibweise fuer scheinbare Groesse: --apparent-size,
                       # -A oder none; leer = noch nicht erkannt
 _DuBasis=""           # app (scheinbare Groesse) oder bloecke (Rueckfall)
@@ -3322,6 +3326,17 @@ w2u_report() {
         fi
     fi
 
+    # Issue #24: wann sich die Windows-Quelle fruehestens selbst abschaltet.
+    # Nur Anzeige - ohne Marker (alte Windows-Version) oder ohne erfolgreiche
+    # Abfrage fehlt die Zeile, und der Bericht ist byte-gleich wie vor #24.
+    local _SrcClose=""
+    if [ -n "$_SrcIdleDays" ] && [ -n "$_SrcSeen" ]; then
+        _SrcClose="$(w2u_close_date "$_SrcSeen" "$_SrcIdleDays")" || _SrcClose=""
+    fi
+    if [ -n "$_SrcClose" ]; then
+        printf ' Quelle aus      : fruehestens %s (Windows schaltet sich nach %s Tagen ohne Zugriff selbst ab und loescht win2unix)\n' "$_SrcClose" "$_SrcIdleDays"
+    fi
+
     # DIE REGEL, positiv formuliert und an genau EINER Stelle (Re-Review Task 8):
     # PASS setzt mindestens eine BINDENDE Beweisschicht voraus. Bindend ist eine
     # Schicht nur, wenn ihr Ergebnis "$_Fail" setzen KANN - die Chunk-
@@ -3759,6 +3774,70 @@ w2u_resolve_owner() {
 # durch dieselben Worker. Das ist eine VORAB-LIEFERUNG ohne Beweiskraft: eigene
 # Ergebnisdatei, keine Wirkung auf den Bericht. Vollstaendig wird es erst durch
 # die normale Phase, den Sweep und den Verify, die Vorhandenes ueberspringen.
+
+# ---- Selbstabschaltung der Windows-Quelle (Issue #24) -------------------------
+# Die Windows-Seite schaltet sich nach N Tagen ohne Zugriff von aussen selbst ab
+# (rsyncd-watch.cmd) und loescht sich. N steht als Marker "[w2u-idle=Nd]" im
+# Modul-Kommentar - und damit NUR in der Modulliste "rsync rsync://host/", nie
+# in einer --list-only-Ausgabe (gemessen, tests/test_rsyncd_conf.sh). Jede
+# Abfrage der Modulliste ist selbst ein Zugriff und beginnt die Frist auf
+# Windows neu; "letzter Kontakt + N Tage" ist deshalb das FRUEHESTE Datum
+# (spaetere Zugriffe und Ausschaltzeit verschieben nur nach hinten).
+# Reine Anzeige: kein Fehler hier darf Exit-Code, PASS oder Bericht aendern -
+# am Berichtszeitpunkt kann die Quelle schon weg sein.
+
+# stdin: Ausgabe von "rsync rsync://host/". stdout: N aus dem ersten Marker
+# (1-9999, ohne fuehrende Null), sonst nichts. Kein awk-Intervall {n,m}: das
+# kann nicht jedes awk. Kein vorzeitiges exit: der Schreiber vor der Pipe
+# bekaeme SIGPIPE (pipefail).
+w2u_parse_idle() {
+    awk '
+        _Done { next }
+        {
+            sub(/\r$/, "")
+            if (match($0, /\[w2u-idle=[1-9][0-9]?[0-9]?[0-9]?d\]/)) {
+                print substr($0, RSTART + 10, RLENGTH - 12)
+                _Done = 1
+            }
+        }'
+}
+
+# TT.MM.JJJJ fuer <epoch> + <tage> Tage, sonst nichts. GNU date (-d @s) oder
+# BSD (-r s), wie w2u_cutoff_date.
+w2u_close_date() {
+    local _Seen="${1:-}" _Days="${2:-}" _Secs
+    case "$_Seen" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    case "$_Days" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    _Secs=$(( _Seen + _Days * 86400 ))
+    date -d "@$_Secs" +%d.%m.%Y 2>/dev/null || date -r "$_Secs" +%d.%m.%Y 2>/dev/null || true
+    return 0
+}
+
+# Fragt die Modulliste des Quellhosts ab und haelt Frist und Zeitpunkt fest
+# (_SrcIdleDays, _SrcSeen, Statusschluessel src_idle_days/src_seen). Scheitert
+# die Abfrage, bleibt alles, wie es war. Immer rc 0.
+w2u_src_idle_probe() {
+    local _Host _Out="" _Days="" _Now=""
+    _Host="${_SrcRoot#rsync://}"
+    _Host="${_Host%%/*}"
+    if [ -z "$_Host" ] || [ -z "$_RsyncBin" ]; then
+        return 0
+    fi
+    _Out="$("$_RsyncBin" ${_XProto:+"$_XProto"} --contimeout=15 --timeout=30 "rsync://$_Host/" 2>/dev/null)" || return 0
+    _Days="$(printf '%s\n' "$_Out" | w2u_parse_idle)" || _Days=""
+    _Now="$(date +%s 2>/dev/null)" || _Now=""
+    case "$_Now" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    _SrcIdleDays="$_Days"
+    _SrcSeen="$_Now"
+    w2u_status "src_idle_days=$_Days" "src_seen=$_Now" || true
+    return 0
+}
 
 # Stichtag JJJJ/MM/TT, heute minus <tage>. GNU date (-d @s) oder BSD (-r s).
 w2u_cutoff_date() {
@@ -4600,6 +4679,10 @@ w2u_report_step() {
         wait "$_HbPid" 2>/dev/null || true
         _HbPid=""
     fi
+    # Issue #24: Frist der Windows-Quelle direkt vor dem Bericht noch einmal
+    # abfragen (HIER, nicht in w2u_report: der laeuft in der Pipe zu tee, also
+    # in einer Subshell). Fehlschlag aendert nichts, der Wert vom Laufbeginn bleibt.
+    w2u_src_idle_probe || true
     if [ -n "$_LogDir" ] && [ -d "$_LogDir" ] && [ -w "$_LogDir" ]; then
         _Rep="${_LogDir%/}/report.txt"
         w2u_report | tee "$_Rep" || _Rc=$?
@@ -4746,6 +4829,9 @@ main() {
     w2u_heartbeat_start
     w2u_du_start
     w2u_preflight
+    # Issue #24: wann schaltet sich die Windows-Quelle selbst ab? Erst nach dem
+    # Preflight - der hat rsync gefunden und die Quelle erreicht. Nur Anzeige.
+    w2u_src_idle_probe || true
 
     _ResultFile="$_TmpDir/results"
     # In JEDEM Modus angelegt, auch in --verify-only.

@@ -7,7 +7,10 @@
 :: Transfers brechen dabei ab - pull.sh setzt beim naechsten Aufruf fort.
 ::
 :: Bleibt bewusst stehen (die Maschine wird verschrottet): Firewall-Regel und
-:: Energieeinstellungen.
+:: Energieeinstellungen. Anders die Selbstabschaltung nach 30 Tagen ohne
+:: Zugriff (Issue #24, rsyncd-watch.cmd): sie entfernt zusaetzlich die
+:: Firewall-Regel und loescht den win2unix-Ordner. Nach STOP laeuft kein
+:: Waechter mehr - dieser Ordner bleibt also stehen, bis man ihn loescht.
 :: ===========================================================================
 :: Ein ! im Pfad frisst die verzoegerte Erweiterung bei jedem %~dp0, ein ' bricht
 :: das PowerShell-'%~f0' der Rechte-Anfrage (Issue #6). Geprueft wird VOR
@@ -78,6 +81,11 @@ if errorlevel 1 (
 echo  [+] Beende rsync.exe...
 taskkill /IM rsync.exe /F >nul 2>&1
 ping -n 3 127.0.0.1 >nul
+:: Zaehler und Flag der Selbstabschaltung (Issue #24) weg - ein spaeteres
+:: START beginnt sauber (es loescht sie ohnehin noch einmal).
+del /q "w2u-idle.txt" >nul 2>&1
+del /q "w2u-idle.tmp" >nul 2>&1
+del /q "w2u-abschalten.flag" >nul 2>&1
 
 call :PortHolder
 if defined _PortPid (

@@ -31,6 +31,8 @@ d_available() {
     return 1
 }
 
+# D_Comment (optional): Modul-Kommentar, z.B. mit dem Marker der Windows-
+# Selbstabschaltung "[w2u-idle=30d]" (Issue #24). Leer = keine comment-Zeile.
 d_start() {
     D_Dir="$(mktemp -d)"
     local _Serve="$1"
@@ -65,6 +67,7 @@ address = 127.0.0.1
     path = $_Serve
     read only = true
     list = yes
+${D_Comment:+    comment = $D_Comment}
 EOF
         # "< /dev/null" ist PFLICHT, nicht Kosmetik (Fund in Task 4, zweimal
         # reproduziert): rsync --daemon prueft per getpeername(stdin), ob es aus

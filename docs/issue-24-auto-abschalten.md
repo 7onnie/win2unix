@@ -1,6 +1,7 @@
 # Issue #24 - Windows-Quelle schaltet sich nach 30 Tagen ohne Zugriff ab
 
-Stand: 2026-12-18, Basis main 0.4.3. Spec, noch nicht umgesetzt.
+Stand: 2026-12-18, Basis main 0.4.3. Umgesetzt auf feat/auto-abschalten; Abweichungen
+bei der Umsetzung stehen in Abschnitt 11.
 
 ## 1. Problem
 
@@ -331,3 +332,35 @@ Gegenprobe: dasselbe, aber vorher `rsync rsync://<ip>/` von Linux -> bleibt an.
 - Kein Gegenstueck "Frist verlaengern" ausser: irgendein Zugriff von Linux
   (`w2u list` reicht nicht, es verbindet nicht; ein `rsync rsync://host/` reicht).
 - Log-Rotation von rsyncd.log.
+
+## 11. Abweichungen bei der Umsetzung
+
+- **Reihenfolge im Waechter (5.1):** der Helfer startet VOR `taskkill`, nicht danach.
+  Grund: endet rsync.exe, endet die Schleife (Flag) und mit ihr die Aufgabe - die
+  Aufgabenplanung koennte den Waechter dabei mitbeenden, bevor er den Helfer
+  gestartet hat. Der Helfer wartet ohnehin selbst, bis rsync.exe weg ist (und
+  beendet es nach 2 min). Aufgabe und Firewall-Regel sind weiterhin zuerst weg.
+  S7 prueft: Vermerk < Flag < Aufgabe < Firewall < Helfer < taskkill.
+- **Filter (4.3 Schritt 2):** je Loopback-Muster ein eigenes `findstr /V /L /I`
+  statt mehrerer `/C:` in einem findstr (bekannter findstr-Fehler bei mehreren
+  Literalen unterschiedlicher Laenge). Gezaehlt wird per `find /c` in eine
+  Datei `w2u-conn.tmp`, gelesen mit `set /p` - keine `^|`-Maskierung in `for /f`.
+- **Zaehlerdatei pruefen:** nicht-numerischer Inhalt wird per
+  `findstr /R /V /X /C:"[0123456789]*"` an der DATEI erkannt (nicht an der
+  Variablen - fremder Inhalt wird nie als Befehlszeile ausgewertet). Mehr als 9
+  Stellen oder fuehrende Null: 0. Fehlt Zeile 2 (Abnahme schreibt nur
+  `2591900`), ist die Basis die aktuelle Zahl und der Zaehler bleibt.
+- **Schleife:** prueft das Flag zusaetzlich vor jedem (Neu-)Start von rsync.exe.
+- **START** loescht neben `w2u-idle.txt` und dem Flag auch `w2u-idle.tmp`; die
+  Frist wird per PowerShell (in START erlaubt) aus der Zeile `set "_IdleDays=N"`
+  des Waechters gelesen, ohne Wert entfernt START den ganzen Marker
+  (`-replace ' \[w2u-idle=d\]', ''`). Das START-Fenster nennt die Frist.
+- **Helfer:** Schutzgitter verlangt `bin\rsync.exe` UND `rsyncd-loop.cmd`
+  (fehlt eines: nichts loeschen); zusaetzlich `%SystemDrive%\Users` und
+  `%SystemDrive%\Windows` gesperrt. Bleibt der Ordner, listet der Vermerk den
+  Rest (`dir /b /a`).
+- **Tests:** S1-S17, M2, M3, M11 in `tests/test_abschalten_static.sh`; M1 in
+  `tests/test_abschalten_log.sh` (Filter aus dem Waechter ueber
+  `tests/lib/waechter_filter.sh`); M4 in `tests/test_rsyncd_conf.sh`; M5-M9 in
+  `tests/test_quelle_aus.sh` (M9 per rsync-Vorschalter, der nur die Modulliste
+  scheitern laesst, in zwei Varianten); M10 in `tests/test_w2u.py`.

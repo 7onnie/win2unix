@@ -26,6 +26,9 @@ title win2unix - rsync-Server
 ::   - Energiesparen/Standby/Platten-Timeout im aktiven Schema auf "nie"
 ::   - geplante Aufgabe "win2unix-rsyncd" (SYSTEM, startet auch nach einem
 ::     Neustart) - DAS ist der Server. Entfernen: STOP-RSYNC-SERVER.cmd
+:: Selbstabschaltung (Issue #24): kommt _IdleDays Tage (rsyncd-watch.cmd) kein
+:: Zugriff von aussen, entfernt der Waechter Aufgabe, Firewall-Regel und
+:: diesen Ordner selbst. Jeder Aufruf dieser Datei beginnt die Frist neu.
 :: Alles wird im Fenster angezeigt, wenn es passiert.
 ::
 :: Der Server haengt NICHT an diesem Fenster und nicht an der Anmeldung
@@ -139,6 +142,24 @@ if not exist "w2u-write.tmp" (
     exit /b 1
 )
 del /q "w2u-write.tmp" >nul 2>&1
+
+:: Issue #24: jeder Aufruf ist eine "neue Aktion". Die Frist der Selbst-
+:: abschaltung beginnt neu (der Waechter liest den Zaehler je Zyklus aus der
+:: Datei), und ein liegengebliebenes Abschalt-Flag geht weg (sonst endete die
+:: Schleife beim ersten Absturz von rsync.exe). Bewusst HIER, vor dem fruehen
+:: Ende "laeuft bereits" - auch dort beginnt die Frist neu, am laufenden
+:: Server aendert das nichts.
+del /q "w2u-idle.txt" >nul 2>&1
+del /q "w2u-idle.tmp" >nul 2>&1
+del /q "w2u-abschalten.flag" >nul 2>&1
+:: Die Frist in Tagen steht EINMAL, im Waechter (set "_IdleDays=..."). Sie geht
+:: als Marker in den Modul-Kommentar, damit Linux das Abschaltdatum anzeigen
+:: kann. Fehlt sie, bleibt _IdleDays leer und der Marker weg.
+set "_IdleDays="
+del /q "w2u-tage.tmp" >nul 2>&1
+powershell -NoProfile -Command "$m = [regex]::Match([IO.File]::ReadAllText('%~dp0rsyncd-watch.cmd'), 'set ._IdleDays=([1-9][0-9]{0,3}).'); if ($m.Success) { [IO.File]::WriteAllText('%~dp0w2u-tage.tmp', $m.Groups[1].Value) }"
+if exist "w2u-tage.tmp" set /p "_IdleDays=" <"w2u-tage.tmp"
+del /q "w2u-tage.tmp" >nul 2>&1
 
 :: --- 3. PowerShell ist Pflicht: es befuellt die Templates und liefert die
 ::        IP-Adressen. Ab Windows 7 immer vorhanden, unter XP nie.
@@ -348,7 +369,7 @@ if not exist "rsyncd.conf" (
 set "_ConfBad="
 for /f "usebackq tokens=1,2,3 delims=|" %%A in ("w2u-drives.tmp") do (
     echo  [+]   Laufwerk %%A: ^(%%B, %%C GB^) als Modul [%%A]
-    powershell -NoProfile -Command "$m = [IO.File]::ReadAllText('%~dp0rsyncd.module.template') -replace '@DRIVE@', '%%A' -replace '@PATH@', '/cygdrive/%%A/' -replace '@LABEL@', '%%B (%%C GB)'; [IO.File]::AppendAllText('%~dp0rsyncd.conf', [string][char]10 + ($m -replace ([string][char]13), ''))"
+    powershell -NoProfile -Command "$m = [IO.File]::ReadAllText('%~dp0rsyncd.module.template') -replace '@DRIVE@', '%%A' -replace '@PATH@', '/cygdrive/%%A/' -replace '@LABEL@', '%%B (%%C GB)' -replace '@IDLEDAYS@', '!_IdleDays!' -replace ' \[w2u-idle=d\]', ''; [IO.File]::AppendAllText('%~dp0rsyncd.conf', [string][char]10 + ($m -replace ([string][char]13), ''))"
     rem Je Laufwerk nachsehen, ob der Block wirklich in der Datei steht. Sonst
     rem waere ein Fehlschlag beim dritten von vier Laufwerken ein stiller
     rem Teilerfolg: Server laeuft, ein Laufwerk fehlt einfach.
@@ -534,6 +555,14 @@ if "!_IsTask!"=="ja" (
     echo   ihn NICHT. Beenden und entfernen: STOP-RSYNC-SERVER.cmd
 ) else (
     echo   ACHTUNG: alter Server im Fenster - Abmelden beendet ihn ^(siehe oben^).
+)
+if defined _IdleDays (
+    echo.
+    echo   Vergessen ist kein Problem: nach !_IdleDays! Tagen ohne Zugriff von aussen
+    echo   schaltet sich der Server selbst ab, entfernt Aufgabe und Firewall-Regel
+    echo   und loescht diesen Ordner. Jeder Zugriff von Linux und jeder Aufruf
+    echo   dieser Datei beginnt die Frist neu. Vermerk danach:
+    echo   %ProgramData%\win2unix-abgeschaltet.log
 )
 echo  ========================================================
 echo.

@@ -506,6 +506,95 @@ class TestRender(Base):
         self.assertIn("1200/2500 37% 1297.3 GB 140 MB/s", row2)
 
 
+class TestQuelleAus(Base):
+    """Issue #24 (M10): die Windows-Quelle schaltet sich nach N Tagen ohne
+    Zugriff ab. pull.sh schreibt src_seen (Epoch des letzten Kontakts) und
+    src_idle_days (N) in den Status; w2u zeigt src_seen + N Tage."""
+
+    def setUp(self):
+        super().setUp()
+        self.tz_backup = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        import time
+        time.tzset()
+        self.w2u.add("j1", "rsync://h/f/A/N", str(self.dst), self.me)
+        self.jd = self.var / "j1"
+        self.jd.mkdir()
+
+    def tearDown(self):
+        super().tearDown()
+        import time
+        time.tzset()
+
+    def st(self, **kv):
+        (self.jd / "status").write_text("".join(f"{k}={v}\n" for k, v in kv.items()))
+
+    def test_src_close(self):
+        f = self.w2u.src_close
+        # 1766059200 = 18.12.2025 12:00 UTC
+        self.assertEqual(f({"src_seen": "1766059200", "src_idle_days": "30"}), "17.01.2026")
+        self.assertEqual(f({"src_seen": "1766059200", "src_idle_days": ""}), "")
+        self.assertEqual(f({"src_seen": "", "src_idle_days": "30"}), "")
+        self.assertEqual(f({}), "")
+        self.assertEqual(f({"src_seen": "abc", "src_idle_days": "30"}), "")
+        self.assertEqual(f({"src_seen": "1766059200", "src_idle_days": "x"}), "")
+        self.assertEqual(f({"src_seen": "1766059200", "src_idle_days": "0"}), "")
+        self.assertEqual(f({"src_seen": "1766059200", "src_idle_days": "-3"}), "")
+        self.assertEqual(f({"src_seen": "99999999999999999999", "src_idle_days": "30"}), "")
+
+    def test_job_state_has_src_close(self):
+        self.st(phase="done", result="PASS", updated=1, src_seen=1766059200, src_idle_days=30)
+        self.assertEqual(self.w2u.job_state("j1")["src_close"], "17.01.2026")
+        self.st(phase="done", result="PASS", updated=1)
+        self.assertEqual(self.w2u.job_state("j1")["src_close"], "")
+
+    def list_out(self):
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.w2u.cmd_list()
+        return buf.getvalue()
+
+    def test_cmd_list_zusatzzeile_nur_wenn_nicht_laufend(self):
+        import time
+        now = int(time.time())
+        self.st(phase="done", result="PASS", updated=now, src_seen=1766059200, src_idle_days=30)
+        out = self.list_out().splitlines()
+        self.assertEqual(len(out), 3)
+        self.assertIn("erledigt", out[1])
+        self.assertEqual(out[2], "  └ Quelle schließt frühestens am 17.01.2026")
+        # laeuft: keine Zusatzzeile (der Lauf fragt selbst und schiebt die Frist)
+        self.show("j1", ActiveState="active", SubState="running", NRestarts=0,
+                  UnitFileState="enabled", ExecMainStatus=0)
+        self.st(phase="parallel", updated=now, src_seen=1766059200, src_idle_days=30)
+        self.assertEqual(len(self.list_out().splitlines()), 2)
+        self.show("j1", ActiveState="activating", SubState="auto-restart", NRestarts=1,
+                  UnitFileState="enabled", ExecMainStatus=1)
+        self.assertEqual(len(self.list_out().splitlines()), 2)
+
+    def test_cmd_list_ohne_wert_wie_bisher(self):
+        import time
+        now = int(time.time())
+        self.st(phase="done", result="PASS", updated=now)
+        out = self.list_out()
+        states = [self.w2u.job_state("j1")]
+        want = "  ".join(t.ljust(w) for t, w in self.w2u.COLS) + "\n" + \
+            "\n".join(self.w2u.render_rows(states, {})) + "\n"
+        self.assertEqual(out, want)
+        self.st(phase="done", result="PASS", updated=now, src_seen="kaputt", src_idle_days=30)
+        self.assertEqual(self.list_out(), want)
+
+    def test_tui_detailzeile(self):
+        self.st(phase="done", result="PASS", updated=1, src_seen=1766059200, src_idle_days=30)
+        s = self.w2u.job_state("j1")
+        self.assertEqual(self.w2u.src_line(s),
+                         " Quelle: rsync://h/f/A/N   (schließt frühestens am 17.01.2026)")
+        self.st(phase="done", result="PASS", updated=1)
+        s = self.w2u.job_state("j1")
+        self.assertEqual(self.w2u.src_line(s), " Quelle: rsync://h/f/A/N")
+
+
 class TestTuiSafe(Base):
     def test_safe_addstr_clips_and_survives(self):
         class FakeScr:

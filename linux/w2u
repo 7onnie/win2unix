@@ -452,6 +452,31 @@ def _short_num(v) -> str:
     return str(n)
 
 
+def src_close(st: dict) -> str:
+    """Issue #24: Datum TT.MM.JJJJ, an dem sich die Windows-Quelle fruehestens
+    selbst abschaltet - letzter Kontakt (src_seen) plus Frist (src_idle_days),
+    beides von pull.sh. Fehlt eins oder ist es unbrauchbar: leer."""
+    try:
+        seen = int(st.get("src_seen", ""))
+        days = int(st.get("src_idle_days", ""))
+    except (TypeError, ValueError):
+        return ""
+    if seen <= 0 or not 1 <= days <= 9999:
+        return ""
+    try:
+        return time.strftime("%d.%m.%Y", time.localtime(seen + days * 86400))
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+def src_line(s: dict) -> str:
+    """Detailzeile "Quelle" der TUI, mit Abschaltdatum der Quelle (Issue #24)."""
+    line = f" Quelle: {s['src']}"
+    if s.get("src_close"):
+        line += f"   (schließt frühestens am {s['src_close']})"
+    return line
+
+
 def job_state(name) -> dict:
     conf = read_job(name)
     st = read_kv(job_dir(name) / "status")
@@ -520,6 +545,7 @@ def job_state(name) -> dict:
         "updated": st.get("updated", ""),
         "age": age,
         "eta": eta,
+        "src_close": src_close(st),
     }
 
 
@@ -704,7 +730,7 @@ def tui():
                 s = states[sel]
                 y = h - 5
                 safe_addstr(stdscr, y, 0, f" Ziel: {s['target']}   Besitzer: {s['owner']}   FAIL in Folge: {s['fail_streak']}"[:w])
-                safe_addstr(stdscr, y + 1, 0, f" Quelle: {s['src']}"[:w])
+                safe_addstr(stdscr, y + 1, 0, src_line(s)[:w])
                 safe_addstr(stdscr, y + 2, 0, f" Meldung: {s['message'] or '–'}"[:w],
                               curses.color_pair(1) if s["label"] in ("aufgegeben", "Konfig-Fehler") else 0)
             else:
@@ -774,8 +800,13 @@ def cmd_list():
         print("keine Auftraege")
         return
     print("  ".join(t.ljust(w) for t, w in COLS))
-    for line in render_rows([job_state(n) for n in names], {}):
+    states = [job_state(n) for n in names]
+    for line, s in zip(render_rows(states, {}), states):
         print(line)
+        # Issue #24: nur bei Auftraegen, die nicht laufen - ein laufender
+        # Auftrag fragt die Quelle selbst ab und schiebt die Frist damit.
+        if s.get("src_close") and s["label"] not in ("läuft", "startet neu"):
+            print(f"  └ Quelle schließt frühestens am {s['src_close']}")
 
 
 def main(argv=None):
