@@ -80,7 +80,9 @@ t_assert_eq "ja" "$(has "$_Watch" 'exit /b')" "Waechter endet ohne Aufgabe"
 # Flach mit "if errorlevel" / goto: %errorlevel% in einem (...)-Block wird beim
 # Einlesen des Blocks eingesetzt, nicht beim Ausfuehren. Keine Bloecke = keine
 # Falle.
-_Blk="$(grep -v '^::' "$_Watch" | grep -c '($')" || _Blk=0
+# CR vorher weg: auf der CRLF-Datei stuende das \r vor dem '$', und die
+# Pruefung waere still immer gruen.
+_Blk="$(tr -d '\r' < "$_Watch" | grep -v '^::' | grep -c '($')" || _Blk=0
 t_assert_eq "0" "$_Blk" "Waechter ohne (...)-Bloecke"
 t_assert_eq "nein" "$(has "$_Watch" 'powershell')" "kein PowerShell (Windows 7, Startzeit)"
 _Lf="$(LC_ALL=C grep -c $'[^\r]$' "$_Watch" 2>/dev/null)" || _Lf=0

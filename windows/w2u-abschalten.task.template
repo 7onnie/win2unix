@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-16"?>
+<!--
+  Einmal-Aufgabe "win2unix-abschalten" (Issue #24). START-RSYNC-SERVER.cmd
+  setzt @HELPER@ (Pfad von w2u-abschalten.cmd in ProgramData, XML-escaped)
+  ein und legt das Ergebnis als w2u-abschalten.xml (UTF-16) in den
+  win2unix-Ordner. Erst der Waechter registriert sie - bei der
+  Selbstabschaltung, per "schtasks /Create /XML" und "schtasks /Run".
+
+  Warum nicht einfach "schtasks /Create /SC ONCE": dessen Standard ist "nur
+  mit Netzteil starten" und "bei Akku beenden". Auf einem Laptop im
+  Akkubetrieb meldet /Run dann Erfolg, der Helfer startet aber nicht, und
+  der Ordner bleibt liegen. Das schlichte /Create bleibt nur der Rueckfall.
+
+  - Kein Ausloeser: die Aufgabe laeuft nur auf /Run.
+  - SYSTEM (S-1-5-18): wie die Hauptaufgabe, darf den Ordner loeschen.
+  - ExecutionTimeLimit PT1H: der Helfer braucht wenige Minuten.
+  - Pfad als Platzhalter statt %ProgramData% im XML: ob die Aufgabenplanung
+    Umgebungsvariablen in Arguments aufloest, ist hier nicht geprueft.
+-->
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>win2unix: loescht nach der Selbstabschaltung den win2unix-Ordner und danach sich selbst.</Description>
+  </RegistrationInfo>
+  <Principals>
+    <Principal id="Author">
+      <UserId>S-1-5-18</UserId>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT1H</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>%SystemRoot%\System32\cmd.exe</Command>
+      <Arguments>/c "@HELPER@"</Arguments>
+    </Exec>
+  </Actions>
+</Task>

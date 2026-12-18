@@ -83,7 +83,7 @@ w_build_conf() {
     sed 's|@HOSTSALLOW@|127.0.0.1|' "$_Root/windows/rsyncd.head.template" > "$_Dir/rsyncd.conf"
     printf 'port = %s\naddress = 127.0.0.1\n' "$_Port" >> "$_Dir/rsyncd.conf"
     printf '\n' >> "$_Dir/rsyncd.conf"
-    sed -e 's|@DRIVE@|c|' -e "s|@PATH@|$_Src|" -e 's|@LABEL@|Testlaufwerk|' \
+    sed -e 's|@DRIVE@|c|' -e "s|@PATH@|$_Src|" -e 's|@LABEL@|Testlaufwerk|' -e 's|@IDLEDAYS@|30|' \
         "$_Root/windows/rsyncd.module.template" >> "$_Dir/rsyncd.conf"
 }
 
@@ -96,10 +96,10 @@ w_build_multi() {
     sed 's|@HOSTSALLOW@|10.0.0.0/24 127.0.0.0/24|' "$_Root/windows/rsyncd.head.template" > "$_Dir/rsyncd.conf"
     printf 'port = %s\naddress = 127.0.0.1\n' "$_Port" >> "$_Dir/rsyncd.conf"
     printf '\n' >> "$_Dir/rsyncd.conf"
-    sed -e 's|@DRIVE@|c|' -e "s|@PATH@|$_Src|" -e 's|@LABEL@|System (120 GB)|' \
+    sed -e 's|@DRIVE@|c|' -e "s|@PATH@|$_Src|" -e 's|@LABEL@|System (120 GB)|' -e 's|@IDLEDAYS@|30|' \
         "$_Root/windows/rsyncd.module.template" >> "$_Dir/rsyncd.conf"
     printf '\n' >> "$_Dir/rsyncd.conf"
-    sed -e 's|@DRIVE@|d|' -e "s|@PATH@|$_Src2|" -e 's|@LABEL@|Daten (2000 GB)|' \
+    sed -e 's|@DRIVE@|d|' -e "s|@PATH@|$_Src2|" -e 's|@LABEL@|Daten (2000 GB)|' -e 's|@IDLEDAYS@|30|' \
         "$_Root/windows/rsyncd.module.template" >> "$_Dir/rsyncd.conf"
 }
 
@@ -193,12 +193,21 @@ fi
 _Out="$("$D_Bin" "rsync://127.0.0.1:$W_Port/" 2>&1)"
 t_assert_contains "$_Out" "c " "Modul c wird gelistet"
 t_assert_contains "$_Out" "Testlaufwerk" "Kommentar aus dem Template kommt an"
+# Issue #24 (M4): der Marker der Selbstabschaltung steht im Modul-Kommentar und
+# erscheint NUR in der Modulliste. Die --list-only-Ausgaben, die pull.sh parst
+# (w2u_parse_listing, Zerlegung, Verify), bleiben frei davon - gemessen statt
+# angenommen. Die eckigen Klammern mitten in der Zeile sind KEIN Abschnittskopf.
+t_assert_contains "$_Out" "Testlaufwerk [w2u-idle=30d]" "M4 Modulliste traegt den Marker [w2u-idle=30d]"
+_Out="$("$D_Bin" --list-only "rsync://127.0.0.1:$W_Port/c/" 2>&1)"
+w_assert_absent "$_Out" "w2u-idle" "M4 --list-only auf das Modul zeigt den Marker nicht"
+t_assert_contains "$_Out" "datei.txt" "M4 --list-only auf das Modul funktioniert"
 
 # Der eigentliche Punkt: max connections OHNE lock file bricht GENAU hier ab
 # ("@ERROR: failed to open lock file"), waehrend das Modul-Listing oben noch
 # funktioniert - Spec 2.5. Die zwei Einstellungen gehoeren zusammen.
 _Out="$("$D_Bin" --list-only -r "rsync://127.0.0.1:$W_Port/c/" 2>&1)"
 t_assert_contains "$_Out" "datei.txt" "Transfer-Pfad funktioniert, lock file ist korrekt gesetzt"
+w_assert_absent "$_Out" "w2u-idle" "M4 -r --list-only zeigt den Marker nicht"
 
 # Controller-Ruling 1: die Wildcard-Muster muessen ueber Leerzeichen hinweg
 # greifen. Mit der Nicht-Wildcard-Form zerfaellt das Muster in drei nutzlose
@@ -246,6 +255,7 @@ if w_start "$_Cfg3" lf w_build_multi; then
     t_assert_contains "$_Out" "Daten (2000 GB)" "mehrere Module: d ist da"
     _Out="$("$D_Bin" --list-only -r "rsync://127.0.0.1:$W_Port/d/" 2>&1)"
     t_assert_contains "$_Out" "zweitplatte.txt" "Transfer aus Modul d, hosts allow mit zwei Subnetzen"
+    w_assert_absent "$_Out" "w2u-idle" "M4 -r --list-only auf ein Modul zeigt den Marker nicht"
     w_stop "$_Cfg3"
 else
     t_assert_eq "ja" "nein" "Daemon startet mit zwei Modulen und zwei Subnetzen in hosts allow"

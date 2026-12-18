@@ -452,6 +452,57 @@ def _short_num(v) -> str:
     return str(n)
 
 
+def src_close(st: dict) -> str:
+    """Issue #24: Datum TT.MM.JJJJ, an dem sich die Windows-Quelle fruehestens
+    selbst abschaltet - letzter Kontakt (src_seen) plus Frist (src_idle_days),
+    beides von pull.sh. Fehlt eins oder ist es unbrauchbar: leer."""
+    try:
+        seen = int(st.get("src_seen", ""))
+        days = int(st.get("src_idle_days", ""))
+    except (TypeError, ValueError):
+        return ""
+    if seen <= 0 or not 1 <= days <= 9999:
+        return ""
+    try:
+        return time.strftime("%d.%m.%Y", time.localtime(seen + days * 86400))
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+def src_close_at(st: dict) -> int:
+    """Epoch, an dem die Frist der Quelle ablaeuft, sonst 0 (wie src_close)."""
+    if not src_close(st):
+        return 0
+    return int(st["src_seen"]) + int(st["src_idle_days"]) * 86400
+
+
+# Labels, bei denen der Auftrag (vermutlich) noch laeuft: der Lauf verbindet
+# selbst und schiebt die Frist - ein Datum vom Laufbeginn waere zu frueh.
+RUNNING_LABELS = ("läuft", "startet neu", "keine Antwort")
+
+
+def src_note(s: dict) -> str:
+    """Text zur Selbstabschaltung der Quelle (Issue #24) fuer list und TUI,
+    leer bei laufenden Auftraegen oder ohne Angabe. Ist die Frist vorbei:
+    Vergangenheit und "vermutlich" - ausgeschaltete Zeit verlaengert sie."""
+    if not s.get("src_close") or s.get("label") in RUNNING_LABELS:
+        return ""
+    at = s.get("src_close_at") or 0
+    if at and at < int(time.time()):
+        return f"Frist lief am {s['src_close']} ab, vermutlich abgeschaltet"
+    return f"schließt frühestens am {s['src_close']}"
+
+
+def src_line(s: dict) -> str:
+    """Detailzeile "Quelle" der TUI, mit Abschaltdatum der Quelle (Issue #24).
+    Das Datum steht VOR der URL: die Zeile wird auf Fensterbreite gekuerzt, und
+    Quell-URLs sind oft ueber 80 Zeichen lang."""
+    note = src_note(s)
+    if note:
+        return f" Quelle ({note}): {s['src']}"
+    return f" Quelle: {s['src']}"
+
+
 def job_state(name) -> dict:
     conf = read_job(name)
     st = read_kv(job_dir(name) / "status")
@@ -520,6 +571,8 @@ def job_state(name) -> dict:
         "updated": st.get("updated", ""),
         "age": age,
         "eta": eta,
+        "src_close": src_close(st),
+        "src_close_at": src_close_at(st),
     }
 
 
@@ -704,7 +757,7 @@ def tui():
                 s = states[sel]
                 y = h - 5
                 safe_addstr(stdscr, y, 0, f" Ziel: {s['target']}   Besitzer: {s['owner']}   FAIL in Folge: {s['fail_streak']}"[:w])
-                safe_addstr(stdscr, y + 1, 0, f" Quelle: {s['src']}"[:w])
+                safe_addstr(stdscr, y + 1, 0, src_line(s)[:w])
                 safe_addstr(stdscr, y + 2, 0, f" Meldung: {s['message'] or '–'}"[:w],
                               curses.color_pair(1) if s["label"] in ("aufgegeben", "Konfig-Fehler") else 0)
             else:
@@ -774,8 +827,16 @@ def cmd_list():
         print("keine Auftraege")
         return
     print("  ".join(t.ljust(w) for t, w in COLS))
-    for line in render_rows([job_state(n) for n in names], {}):
+    states = [job_state(n) for n in names]
+    for line, s in zip(render_rows(states, {}), states):
         print(line)
+        # Issue #24: nur bei Auftraegen, die nicht laufen (src_note) - ein
+        # laufender Auftrag fragt die Quelle selbst ab und schiebt die Frist.
+        note = src_note(s)
+        if note.startswith("Frist"):
+            print(f"  └ Quelle: {note}")
+        elif note:
+            print(f"  └ Quelle {note}")
 
 
 def main(argv=None):

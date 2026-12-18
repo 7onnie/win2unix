@@ -38,6 +38,37 @@ Absicht, die Transfers dauern oft Tage. **Beenden und entfernen: `STOP-RSYNC-SER
 (ebenfalls als Administrator, fordert die Rechte selbst an). Laufende Transfers brechen dabei
 ab, `pull.sh` setzt beim nächsten Aufruf fort.
 
+### Selbstabschaltung nach 30 Tagen ohne Zugriff
+
+Wer `STOP-RSYNC-SERVER.cmd` vergisst, lässt kein Loch auf Dauer stehen: kommt **30 Tage lang
+kein Zugriff von außen** (Linux listet, überträgt oder fragt nur `rsync rsync://<IP>/` ab),
+schaltet sich der Server selbst ab. Der Wächter (`rsyncd-watch.cmd`) entfernt dann die
+Aufgabe `win2unix-rsyncd`, die Firewall-Regel `win2unix rsync` und `rsync.exe` und lässt den
+win2unix-Ordner löschen (Helfer `w2u-abschalten.cmd`, als eigene Einmal-Aufgabe
+`win2unix-abschalten`). Warum der Server weg ist, steht danach in
+`%ProgramData%\win2unix-abgeschaltet.log` und im Ereignisprotokoll (Anwendung, Quelle `win2unix`).
+
+- **Jede neue Aktion beginnt die Frist neu:** jede Verbindung von einer anderen Adresse als
+  dem Rechner selbst, und jeder Aufruf von `START-RSYNC-SERVER.cmd` (auch der zweite Klick
+  „läuft bereits"). Die eigenen Proben des Wächters über 127.0.0.1 zählen nicht.
+- Gezählt wird Leerlaufzeit, **kein Kalenderdatum** (`w2u-idle.txt` im Ordner): die Frist
+  übersteht einen Neustart, Zeit, in der der Rechner aus ist oder schläft, zählt nicht mit —
+  sie kann sich also nur verlängern, nie verkürzen. Gemeint sind 30 Tage
+  **Laufzeit des Rechners**: ein Praxis-PC, der nachts ausgeschaltet wird (etwa 10 Stunden am Tag an), schaltet
+  den Server erst nach rund 72 Kalendertagen ab. Das Datum auf der Linux-Seite ist deshalb ein
+  „frühestens".
+- Die Frist steht als `set "_IdleDays=30"` oben in `rsyncd-watch.cmd`.
+- Gelöscht wird nur, was win2unix mitbringt oder anlegt. Liegen fremde Dateien im Ordner
+  (z. B. direkt auf den Desktop entpackt), bleiben sie samt Ordner stehen; der Vermerk nennt sie.
+- Linux sieht das Datum: `w2u list` zeigt bei Aufträgen, die nicht laufen, eine Zeile
+  `└ Quelle schließt frühestens am TT.MM.JJJJ`, der Abschlussbericht eine Zeile `Quelle aus`.
+  Ist das Datum vorbei, heißt die Zeile `└ Quelle: Frist lief am TT.MM.JJJJ ab, vermutlich
+  abgeschaltet` (vermutlich, weil ausgeschaltete Zeit die Frist verlängert). Während ein Auftrag
+  läuft, steht kein Datum da: der Lauf verbindet selbst und schiebt die Frist.
+  „Frühestens", weil jeder spätere Zugriff die Frist wieder verschiebt. `w2u list` allein
+  verbindet nicht und hält die Quelle deshalb nicht am Leben, `rsync rsync://<IP>/` schon.
+  Eine ältere Windows-Seite ohne diese Funktion liefert kein Datum — dann fehlt die Zeile.
+
 Stürzt `rsync.exe` ab, startet die Aufgabe ihn nach 60 Sekunden neu (`rsyncd-loop.cmd`,
 vermerkt in `rsyncd.log`). Nach dem Start prüft das Skript selbst, dass ein Laufwerk über das
 Netz lesbar ist, nicht nur, dass der Port offen ist.
@@ -66,7 +97,9 @@ Drei Dinge, alle im Fenster als `AENDERT DIESE MASCHINE` angesagt:
   (`powercfg /change standby-timeout-ac 0` und die drei Geschwister `hibernate-`, `disk-`,
   `monitor-timeout-ac`).
 
-Firewall-Regel und Energieschema bleiben bewusst stehen, auch nach `STOP-RSYNC-SERVER.cmd`: die Maschine wird verschrottet, und ein Rechner, der mitten im
+Firewall-Regel und Energieschema bleiben bewusst stehen, auch nach `STOP-RSYNC-SERVER.cmd` (die
+[Selbstabschaltung](#selbstabschaltung-nach-30-tagen-ohne-zugriff) entfernt die Firewall-Regel
+dagegen mit): die Maschine wird verschrottet, und ein Rechner, der mitten im
 TB-Transfer einschläft, ist das größere Problem. Überlebt die Kiste doch — siehe
 [Aufräumen](#aufräumen-falls-die-maschine-doch-weiterlebt).
 
@@ -353,7 +386,9 @@ Abgesichert ist es durch drei Dinge:
 
 - `read only` in jedem Modul — es lässt sich nichts auf die Quelle schreiben,
 - der Server läuft, bis `STOP-RSYNC-SERVER.cmd` ihn entfernt — **auch über Neustarts hinweg**.
-  Nach dem letzten PASS also nicht vergessen.
+  Nach dem letzten PASS also nicht vergessen. Wer es doch vergisst: nach 30 Tagen ohne Zugriff
+  schaltet er sich selbst ab und löscht sich
+  ([Selbstabschaltung](#selbstabschaltung-nach-30-tagen-ohne-zugriff)).
 
 `hosts allow` steht bewusst auf `0.0.0.0/0`: jeder, der Port 873 erreicht, darf lesen. Früher
 waren es die lokalen /24-Netze der Maschine — das hat im ersten Ernstfall den Client ausgesperrt,
@@ -398,6 +433,16 @@ der Windows-Seite, die erzeugte `rsyncd.conf`, wird von `tests/test_rsyncd_conf.
 ausgelieferten Templates gebaut und gegen einen echten Daemon geprüft. Offen bleibt damit die
 Kombination cwRsync-Daemon (rsync 3.4) gegen openrsync-Client: dieselbe Protokollfamilie, kleines
 Restrisiko — der erste Lauf gegen echte Hardware räumt es aus.
+
+Die Selbstabschaltung (Issue #24) ist ebenfalls nur statisch und per Nachbildung geprüft: der
+Zugriffs-Filter läuft in `tests/test_abschalten_log.sh` gegen ein echtes Daemon-Log, die
+Löschliste und die Zählerentscheidung in `tests/test_abschalten_static.sh`. Ungeprüft sind das
+echte Cygwin-Logformat, `schtasks` (Einmal-Aufgabe, Löschen der laufenden Aufgabe), `findstr` auf
+das offene Log, gesperrte Dateien nach `taskkill` und `eventcreate` unter SYSTEM. Abnahme auf
+echtem Windows: in einem Administrator-`cmd` in `C:\win2unix` genau `>w2u-idle.txt echo 2591900`
+eingeben (nicht `echo … > w2u-idle.txt`, das hängt ein Leerzeichen an, und nicht PowerShell `>`,
+das schreibt UTF-16 — beides gilt als unlesbar und beginnt die Frist neu); der nächste Zyklus
+(≤ 6 min) schaltet ab. Gegenprobe: vorher `rsync rsync://<IP>/` von Linux — dann bleibt er an.
 
 ## Lizenz
 
