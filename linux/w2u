@@ -469,12 +469,37 @@ def src_close(st: dict) -> str:
         return ""
 
 
+def src_close_at(st: dict) -> int:
+    """Epoch, an dem die Frist der Quelle ablaeuft, sonst 0 (wie src_close)."""
+    if not src_close(st):
+        return 0
+    return int(st["src_seen"]) + int(st["src_idle_days"]) * 86400
+
+
+# Labels, bei denen der Auftrag (vermutlich) noch laeuft: der Lauf verbindet
+# selbst und schiebt die Frist - ein Datum vom Laufbeginn waere zu frueh.
+RUNNING_LABELS = ("läuft", "startet neu", "keine Antwort")
+
+
+def src_note(s: dict) -> str:
+    """Text zur Selbstabschaltung der Quelle (Issue #24) fuer list und TUI,
+    leer bei laufenden Auftraegen oder ohne Angabe. Ist die Frist vorbei:
+    Vergangenheit und "vermutlich" - ausgeschaltete Zeit verlaengert sie."""
+    if not s.get("src_close") or s.get("label") in RUNNING_LABELS:
+        return ""
+    at = s.get("src_close_at") or 0
+    if at and at < int(time.time()):
+        return f"Frist lief am {s['src_close']} ab, vermutlich abgeschaltet"
+    return f"schließt frühestens am {s['src_close']}"
+
+
 def src_line(s: dict) -> str:
     """Detailzeile "Quelle" der TUI, mit Abschaltdatum der Quelle (Issue #24).
     Das Datum steht VOR der URL: die Zeile wird auf Fensterbreite gekuerzt, und
     Quell-URLs sind oft ueber 80 Zeichen lang."""
-    if s.get("src_close"):
-        return f" Quelle (schließt frühestens am {s['src_close']}): {s['src']}"
+    note = src_note(s)
+    if note:
+        return f" Quelle ({note}): {s['src']}"
     return f" Quelle: {s['src']}"
 
 
@@ -547,6 +572,7 @@ def job_state(name) -> dict:
         "age": age,
         "eta": eta,
         "src_close": src_close(st),
+        "src_close_at": src_close_at(st),
     }
 
 
@@ -804,10 +830,13 @@ def cmd_list():
     states = [job_state(n) for n in names]
     for line, s in zip(render_rows(states, {}), states):
         print(line)
-        # Issue #24: nur bei Auftraegen, die nicht laufen - ein laufender
-        # Auftrag fragt die Quelle selbst ab und schiebt die Frist damit.
-        if s.get("src_close") and s["label"] not in ("läuft", "startet neu"):
-            print(f"  └ Quelle schließt frühestens am {s['src_close']}")
+        # Issue #24: nur bei Auftraegen, die nicht laufen (src_note) - ein
+        # laufender Auftrag fragt die Quelle selbst ab und schiebt die Frist.
+        note = src_note(s)
+        if note.startswith("Frist"):
+            print(f"  └ Quelle: {note}")
+        elif note:
+            print(f"  └ Quelle {note}")
 
 
 def main(argv=None):

@@ -167,38 +167,47 @@ ping -n %_EveryPing% 127.0.0.1 >nul
 goto Check
 
 :Shutdown
-:: Was die Sicherheit betrifft, tut der Waechter selbst, in dieser Reihenfolge:
-:: Vermerk, Flag (die Schleife startet rsync.exe dann nicht neu), Aufgabe
-:: loeschen (ohne /End - das traefe den eigenen Prozessbaum, bevor der Rest
-:: getan ist), Firewall-Regel weg. Dann den Helfer als EIGENE Einmal-Aufgabe
-:: starten (die Aufgabenplanung kann Kindprozesse einer endenden Aufgabe
-:: mitbeenden, start /b ueberlebte das wohl nicht), und erst danach rsync.exe
-:: beenden: endet rsync.exe, endet die Schleife und mit ihr die Aufgabe - der
-:: Helfer laeuft dann schon. Er wartet selbst, bis rsync.exe weg ist.
+:: Reihenfolge (Review): erst alles, was der Waechter SELBST tun muss, dann
+:: die eigene Aufgabe loeschen. Ob schtasks /Delete auf die laufende Aufgabe
+:: ihren Prozessbaum mitbeendet, ist ungeprueft (kein Windows zum Testen) -
+:: endete der Waechter dort, ist trotzdem schon alles erledigt:
+:: Vermerk, Flag (die Schleife startet rsync.exe dann nicht neu), Firewall-
+:: Regel weg, Helfer kopieren, als EIGENE Einmal-Aufgabe anlegen und starten
+:: (die Aufgabenplanung kann Kindprozesse einer endenden Aufgabe mitbeenden,
+:: start /b ueberlebte das wohl nicht), dann Aufgabe loeschen (ohne /End -
+:: das traefe sicher den eigenen Prozessbaum) und rsync.exe beenden. Der
+:: Helfer wartet selbst, bis rsync.exe weg ist.
 >>"%_Note%" echo %date% %time% win2unix: rsync-Server in "%CD%" abgeschaltet - %_IdleDays% Tage ohne Zugriff von aussen (Leerlauf %_Idle% s). Aufgabe, Firewall-Regel und rsync.exe werden entfernt, der Ordner wird geloescht.
 eventcreate /L APPLICATION /T INFORMATION /SO win2unix /ID 24 /D "win2unix: rsync-Server in %CD% nach %_IdleDays% Tagen ohne Zugriff von aussen abgeschaltet, Ordner wird geloescht. Vermerk: %_Note%" >nul 2>&1
 >>"rsyncd.log" echo %date% %time% [win2unix] Waechter: %_IdleDays% Tage ohne Zugriff von aussen - schalte den Server ab
 >"%_StopFlag%" echo abschalten
-schtasks /Delete /TN "win2unix-rsyncd" /F >nul 2>&1
-if errorlevel 1 >>"%_Note%" echo %date% %time% win2unix: Aufgabe win2unix-rsyncd liess sich nicht loeschen
 netsh advfirewall firewall delete rule name="win2unix rsync" >nul 2>&1
 if errorlevel 1 >>"%_Note%" echo %date% %time% win2unix: Firewall-Regel "win2unix rsync" liess sich nicht loeschen (oder fehlte)
 copy /y "w2u-abschalten.cmd" "%_Pd%\w2u-abschalten.cmd" >nul 2>&1
 :: "cd" ohne Argument gibt den Ordner aus - anders als "echo %CD%" auch dann
 :: vollstaendig, wenn der Pfad ein & enthaelt.
 >"%_Pd%\w2u-abschalten.dir" cd
+:: Zuerst die Aufgabe aus der XML, die START vorbereitet hat (Akku-Bedingungen
+:: aus - ein schlichtes /Create startet auf einem Laptop im Akkubetrieb still
+:: nicht). Fehlt sie (aelteres START) oder scheitert sie: schlichtes /Create.
+schtasks /Create /TN "win2unix-abschalten" /XML "%~dp0w2u-abschalten.xml" /F >nul 2>&1
+if not errorlevel 1 goto ShutdownRun
 schtasks /Create /TN "win2unix-abschalten" /SC ONCE /ST 00:00 /RU SYSTEM /RL HIGHEST /TR "%_Pd%\w2u-abschalten.cmd" /F >nul 2>&1
 if errorlevel 1 goto ShutdownFallback
+
+:ShutdownRun
 schtasks /Run /TN "win2unix-abschalten" >nul 2>&1
 if errorlevel 1 goto ShutdownFallback
 >>"%_Note%" echo %date% %time% win2unix: Helfer zum Loeschen des Ordners als Aufgabe win2unix-abschalten gestartet
-goto ShutdownKill
+goto ShutdownDel
 
 :ShutdownFallback
 >>"%_Note%" echo %date% %time% win2unix: Helfer ohne eigene Aufgabe gestartet (schtasks scheiterte)
 start "" cmd /c "%_Pd%\w2u-abschalten.cmd"
 
-:ShutdownKill
+:ShutdownDel
+schtasks /Delete /TN "win2unix-rsyncd" /F >nul 2>&1
+if errorlevel 1 >>"%_Note%" echo %date% %time% win2unix: Aufgabe win2unix-rsyncd liess sich nicht loeschen
 taskkill /IM rsync.exe /F >nul 2>&1
 exit /b 0
 

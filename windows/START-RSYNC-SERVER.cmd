@@ -439,6 +439,13 @@ if errorlevel 1 (
 )
 del /q "w2u-schtasks.tmp" >nul 2>&1
 del /q "w2u-task.xml" >nul 2>&1
+:: Fuer die Selbstabschaltung (Issue #24): die Aufgabe des Helfers schon
+:: jetzt als XML vorbereiten - der Waechter darf kein PowerShell benutzen und
+:: registriert sie erst nach Wochen. Akku-Bedingungen stehen in der Vorlage
+:: (w2u-abschalten.task.template). Die Datei BLEIBT liegen. Scheitert das
+:: hier, nimmt der Waechter ein schlichtes schtasks /Create.
+del /q "w2u-abschalten.xml" >nul 2>&1
+powershell -NoProfile -Command "$p = $env:ProgramData; if ($p) { $h = [Security.SecurityElement]::Escape($p.TrimEnd([char]92) + [char]92 + 'w2u-abschalten.cmd').Replace('$', '$$'); $t = [IO.File]::ReadAllText('%~dp0w2u-abschalten.task.template') -replace '@HELPER@', $h; [IO.File]::WriteAllText('%~dp0w2u-abschalten.xml', $t, [Text.Encoding]::Unicode) }"
 
 :: Erst "laeuft" melden, wenn der Port wirklich lauscht. Frueher stand hier
 :: "Server laeuft", auch wenn der Daemon eine Sekunde spaeter starb.
@@ -561,7 +568,8 @@ if defined _IdleDays (
     echo   Vergessen ist kein Problem: nach !_IdleDays! Tagen ohne Zugriff von aussen
     echo   schaltet sich der Server selbst ab, entfernt Aufgabe und Firewall-Regel
     echo   und loescht diesen Ordner. Jeder Zugriff von Linux und jeder Aufruf
-    echo   dieser Datei beginnt die Frist neu. Vermerk danach:
+    echo   dieser Datei beginnt die Frist neu. Zeit, in der der Rechner aus ist, zaehlt nicht mit
+    echo   ^(die Frist verlaengert sich dann^). Vermerk danach:
     echo   %ProgramData%\win2unix-abgeschaltet.log
 )
 echo  ========================================================

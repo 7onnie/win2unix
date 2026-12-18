@@ -216,9 +216,15 @@ _Ev="$(ln_of "$_W" 'eventcreate /L APPLICATION' "${_Sd:-1}")"
 _Flag="$(ln_of "$_W" '>"%_StopFlag%" echo' "${_Sd:-1}")"
 _Del="$(ln_of "$_W" 'schtasks /Delete /TN "win2unix-rsyncd" /F' "${_Sd:-1}")"
 _Fw="$(ln_of "$_W" 'netsh advfirewall firewall delete rule name="win2unix rsync"' "${_Sd:-1}")"
-_Hlp="$(ln_of "$_W" 'schtasks /Create /TN "win2unix-abschalten"' "${_Sd:-1}")"
+_Hlp="$(ln_of "$_W" 'schtasks /Create /TN "win2unix-abschalten" /SC ONCE' "${_Sd:-1}")"
 _Kill="$(ln_of "$_W" 'taskkill /IM rsync.exe /F' "${_Sd:-1}")"
-t_assert_eq "ja" "$(ordered "$_Note" "$_Flag" "$_Del" "$_Fw" "$_Hlp" "$_Kill")" "S7 Reihenfolge: Vermerk < Flag < Aufgabe weg < Firewall weg < Helfer < rsync.exe beenden"
+_Cp="$(ln_of "$_W" 'copy /y "w2u-abschalten.cmd"' "${_Sd:-1}")"
+_HlpX="$(ln_of "$_W" 'schtasks /Create /TN "win2unix-abschalten" /XML' "${_Sd:-1}")"
+_Run="$(ln_of "$_W" 'schtasks /Run /TN "win2unix-abschalten"' "${_Sd:-1}")"
+# Review: ob schtasks /Delete auf die LAUFENDE Aufgabe ihren Prozessbaum
+# beendet, ist ungeprueft. Deshalb kommt alles, was der Waechter selbst tun
+# muss (Firewall weg, Helfer anlegen UND starten), VOR dem Loeschen der Aufgabe.
+t_assert_eq "ja" "$(ordered "$_Note" "$_Flag" "$_Fw" "$_Cp" "$_HlpX" "$_Hlp" "$_Run" "$_Del" "$_Kill")" "S7 Reihenfolge: Vermerk < Flag < Firewall weg < Helfer kopieren < Helfer anlegen (XML, dann schlicht) < Helfer starten < Aufgabe weg < rsync.exe beenden"
 t_assert_eq "ja" "$(ordered "$_Sd" "$_Ev")" "Vermerk zusaetzlich im Ereignisprotokoll"
 t_assert_eq "ja" "$(has "$_W" 'set "_Note=%_Pd%\win2unix-abgeschaltet.log"')" "Vermerk liegt ausserhalb des Ordners (ProgramData)"
 t_assert_eq "nein" "$(has "$_W" 'schtasks /End')" "S8 kein schtasks /End im Waechter (traefe den eigenen Prozessbaum)"
@@ -228,6 +234,41 @@ t_assert_eq "\"win2unix rsync\"" "$_FwWatch" "S9 Waechter entfernt die Firewall-
 t_assert_eq "$_FwStart" "$_FwWatch" "S9 Regelname im Waechter == Regelname in START"
 t_assert_eq "ja" "$(has "$_W" 'schtasks /Create /TN "win2unix-abschalten" /SC ONCE /ST 00:00 /RU SYSTEM /RL HIGHEST /TR "%_Pd%\w2u-abschalten.cmd" /F')" "S11 Helfer als eigene Einmal-Aufgabe unter SYSTEM"
 t_assert_eq "ja" "$(has "$_W" 'schtasks /Run /TN "win2unix-abschalten"')" "S11 Einmal-Aufgabe wird per /Run ausgeloest"
+# Review: schlichtes schtasks /Create setzt "nur mit Netzteil starten" und
+# "bei Akku beenden" - auf einem Laptop startete der Helfer dann still nicht.
+# START legt dafuer w2u-abschalten.xml an (Akku-Bedingungen aus); der
+# Waechter nimmt sie, und nur wenn das scheitert, das schlichte /Create.
+t_assert_eq "ja" "$(has "$_W" 'schtasks /Create /TN "win2unix-abschalten" /XML "%~dp0w2u-abschalten.xml" /F')" "Helfer-Aufgabe zuerst aus der XML von START"
+_XOk="$(ln_of "$_W" 'if not errorlevel 1 goto ShutdownRun' "${_HlpX:-1}")"
+t_assert_eq "ja" "$(ordered "$_HlpX" "$_XOk" "$_Hlp")" "XML angelegt -> direkt starten, sonst Rueckfall auf schlichtes /Create"
+_HTpl="$_Win/w2u-abschalten.task.template"
+if [ -f "$_HTpl" ]; then
+    _HT="$(tr -d '\r' < "$_HTpl")"
+else
+    _HT=""
+fi
+t_assert_contains "$_HT" "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>" "Helfer-Vorlage: startet auch im Akkubetrieb"
+t_assert_contains "$_HT" "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>" "Helfer-Vorlage: wird bei Akku nicht beendet"
+t_assert_contains "$_HT" "<UserId>S-1-5-18</UserId>" "Helfer-Vorlage: SYSTEM"
+t_assert_contains "$_HT" "<Command>%SystemRoot%\System32\cmd.exe</Command>" "Helfer-Vorlage: cmd.exe wie die Hauptaufgabe"
+t_assert_contains "$_HT" '<Arguments>/c "@HELPER@"</Arguments>' "Helfer-Vorlage: Pfad des Helfers als Platzhalter (keine Umgebungsvariable im XML)"
+t_assert_eq "0" "$(printf '%s\n' "$_HT" | grep -c '<Triggers>')" "Helfer-Vorlage: kein Ausloeser, nur /Run"
+# Wohlgeformt nach dem Einsetzen (wie START: XML-escaped, hier ein Pfad mit &).
+# Die Deklaration sagt UTF-16, weil START so schreibt - fuer xmllint auf UTF-8.
+if command -v xmllint >/dev/null 2>&1; then
+    printf '%s\n' "$_HT" | sed -e 's/encoding="UTF-16"/encoding="UTF-8"/' \
+        -e 's/@HELPER@/C:\\Daten \&amp; Co\\w2u-abschalten.cmd/' > "$_Tmp/helper.xml"
+    _Wf="$(xmllint --noout "$_Tmp/helper.xml" 2>&1 && echo ok)"
+    t_assert_eq "ok" "$_Wf" "Helfer-Vorlage ist nach dem Einsetzen wohlgeformtes XML"
+    _Arg="$(xmllint --xpath 'string(//*[local-name()="Arguments"])' "$_Tmp/helper.xml" 2>/dev/null)"
+    t_assert_eq '/c "C:\Daten & Co\w2u-abschalten.cmd"' "$_Arg" "Helfer-Vorlage: Argument nach dem Einsetzen"
+fi
+t_assert_eq "ja" "$(has "$_S" "rsyncd-watch.cmd" )" "START kennt den Waechter"
+t_assert_eq "ja" "$(has "$_S" "ReadAllText('%~dp0w2u-abschalten.task.template') -replace '@HELPER@'")" "START fuellt die Helfer-Vorlage"
+t_assert_eq "ja" "$(has "$_S" "WriteAllText('%~dp0w2u-abschalten.xml', \$t, [Text.Encoding]::Unicode)")" "START schreibt w2u-abschalten.xml als UTF-16"
+_SXDel="$(ln_last "$_S" 'del /q "w2u-abschalten.xml"')"
+_SXMk="$(ln_last "$_S" "WriteAllText('%~dp0w2u-abschalten.xml'")"
+t_assert_eq "ja" "$(ordered "$_SXDel" "$_SXMk")" "START laesst w2u-abschalten.xml nach dem Anlegen liegen (der Waechter braucht sie Wochen spaeter)"
 t_assert_eq "nein" "$(has "$_W" '/SD ')" "S11 kein /SD (Datumsformat haengt vom Gebietsschema ab)"
 t_assert_eq "0" "$(grep -c 'start "" /b.*abschalten' "$_W")" "S11 kein start /b fuer den Helfer (Job-Objekt der Aufgabe)"
 t_assert_eq "ja" "$(has "$_W" 'start "" cmd /c "%_Pd%\w2u-abschalten.cmd"')" "S11 Rueckfall ohne /b, wenn schtasks /Create scheitert"
@@ -270,6 +311,26 @@ _HSelf="$(grep -n . "$_H" | tail -n 1 | cut -d: -f1)"
 t_assert_eq "ja" "$(ordered "$_HNote" "$_HDelT" "$_HSelf")" "S14 Vermerk < eigene Aufgabe loeschen < sich selbst loeschen"
 t_assert_eq 'del /f /q "%~f0"' "$(grep . "$_H" | tail -n 1)" "S14 letzte Zeile loescht den Helfer selbst"
 t_assert_eq "ja" "$(has "$_H" 'del /f /q "%_DirFile%"')" "Helfer raeumt die Beidatei weg"
+_HDir="$(ln_last "$_H" 'del /f /q "%_DirFile%"')"
+t_assert_eq "ja" "$(ordered "$_HDir" "$_HDelT")" "Beidatei weg, BEVOR die eigene (laufende) Aufgabe geloescht wird"
+
+# Review: laeuft START erneut, waehrend der Helfer wartet, darf er den neuen
+# Server weder beenden noch dessen Ordner loeschen. START loescht das Flag -
+# fehlt es, bricht der Helfer ab.
+_Await="$(ln_of "$_H" ':AwaitRsync')"
+_Tl="$(ln_of "$_H" 'tasklist /FI "IMAGENAME eq rsync.exe"' "${_Await:-1}")"
+_FlA="$(ln_of "$_H" 'if not exist "%_Dir%\w2u-abschalten.flag" goto Revoked' "${_Await:-1}")"
+t_assert_eq "ja" "$(ordered "$_Await" "$_FlA" "$_Tl")" "Helfer prueft das Flag in jeder Warterunde"
+_RK="$(ln_of "$_H" ':RsyncKill')"
+_FlK="$(ln_of "$_H" 'if not exist "%_Dir%\w2u-abschalten.flag" goto Revoked' "${_RK:-1}")"
+_TK="$(ln_of "$_H" 'taskkill /IM rsync.exe /F' "${_RK:-1}")"
+t_assert_eq "ja" "$(ordered "$_RK" "$_FlK" "$_TK")" "Helfer prueft das Flag vor taskkill"
+_RG="$(ln_of "$_H" ':RsyncGone')"
+_FlG="$(ln_of "$_H" 'if not exist "%_Dir%\w2u-abschalten.flag" goto Revoked' "${_RG:-1}")"
+t_assert_eq "ja" "$(ordered "$_RG" "$_FlG" "$_FirstDel")" "Helfer prueft das Flag unmittelbar vor dem ersten Loeschen"
+_Rv="$(ln_of "$_H" ':Revoked')"
+_RvN="$(ln_of "$_H" 'Abschaltung zurueckgenommen' "${_Rv:-1}")"
+t_assert_eq "ja" "$(ordered "$_Rv" "$_RvN" "$_HDelT")" "zurueckgenommen: Vermerk, dann nur noch eigene Aufgabe aufraeumen"
 
 # ---- M3: Loeschliste deckt das ganze Bundle ab ----------------------------------
 # Muster des Helfers: Namen aus der for-Liste, Ordner aus rd /s, Wildcards aus del.
@@ -322,6 +383,12 @@ t_assert_eq "ja" "$(has "$_S" "-replace ' \\[w2u-idle=d\\]', ''")" "S16 ohne Wer
 _Tpl="$(tr -d '\r' < "$_Win/rsyncd.module.template")"
 t_assert_contains "$_Tpl" "    comment = @LABEL@ [w2u-idle=@IDLEDAYS@d]" "Modul-Template traegt den Marker"
 t_assert_eq "1" "$(printf '%s\n' "$_Tpl" | grep -c '@IDLEDAYS@')" "Platzhalter nur in der comment-Zeile (sonst ersetzte er sich im Kommentar)"
+
+# ---- Review: Frist zaehlt nur Laufzeit -------------------------------------------
+# Der Waechter zaehlt Sekunden, in denen er laeuft (kein Kalenderdatum). Das
+# muss dort stehen, wo der Mensch die Frist liest: im START-Fenster und im README.
+t_assert_eq "ja" "$(has "$_S" 'Zeit, in der der Rechner aus ist, zaehlt nicht mit')" "START-Fenster: ausgeschaltete Zeit verlaengert die Frist"
+t_assert_eq "ja" "$(has "$_Root/README.md" 'Laufzeit des Rechners')" "README: Frist zaehlt Laufzeit, nicht Kalendertage"
 
 # ---- STOP ---------------------------------------------------------------------
 t_assert_eq "ja" "$(has "$_P" 'del /q "w2u-idle.txt"')" "STOP raeumt den Zaehler weg"

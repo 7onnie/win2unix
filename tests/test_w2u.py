@@ -524,6 +524,8 @@ class TestQuelleAus(Base):
     def tearDown(self):
         super().tearDown()
         import time
+        # Base.tearDown hat os.environ (samt TZ) schon zurueckgesetzt - tzset
+        # uebernimmt das nur noch fuer die Zeitfunktionen.
         time.tzset()
 
     def st(self, **kv):
@@ -559,19 +561,42 @@ class TestQuelleAus(Base):
     def test_cmd_list_zusatzzeile_nur_wenn_nicht_laufend(self):
         import time
         now = int(time.time())
-        self.st(phase="done", result="PASS", updated=now, src_seen=1766059200, src_idle_days=30)
+        seen = now - 86400          # gestern: Frist endet in 29 Tagen
+        want = time.strftime("%d.%m.%Y", time.localtime(seen + 30 * 86400))
+        self.st(phase="done", result="PASS", updated=now, src_seen=seen, src_idle_days=30)
         out = self.list_out().splitlines()
         self.assertEqual(len(out), 3)
         self.assertIn("erledigt", out[1])
-        self.assertEqual(out[2], "  └ Quelle schließt frühestens am 17.01.2026")
+        self.assertEqual(out[2], f"  └ Quelle schließt frühestens am {want}")
         # laeuft: keine Zusatzzeile (der Lauf fragt selbst und schiebt die Frist)
         self.show("j1", ActiveState="active", SubState="running", NRestarts=0,
                   UnitFileState="enabled", ExecMainStatus=0)
-        self.st(phase="parallel", updated=now, src_seen=1766059200, src_idle_days=30)
+        self.st(phase="parallel", updated=now, src_seen=seen, src_idle_days=30)
+        self.assertEqual(len(self.list_out().splitlines()), 2)
+        # "keine Antwort" (Dienst laeuft, nur der Herzschlag ist alt): der Lauf
+        # schiebt die Frist ebenfalls - keine Zusatzzeile
+        self.st(phase="parallel", updated=now - self.w2u.STALE_SECS - 60,
+                src_seen=seen, src_idle_days=30)
+        self.assertEqual(self.w2u.job_state("j1")["label"], "keine Antwort")
         self.assertEqual(len(self.list_out().splitlines()), 2)
         self.show("j1", ActiveState="activating", SubState="auto-restart", NRestarts=1,
                   UnitFileState="enabled", ExecMainStatus=1)
         self.assertEqual(len(self.list_out().splitlines()), 2)
+
+    def test_cmd_list_frist_abgelaufen(self):
+        # Review: ein laengst erledigter Auftrag darf kein kuenftiges Ereignis
+        # melden - die Frist ist vorbei, die Quelle vermutlich weg.
+        import time
+        now = int(time.time())
+        seen = now - 40 * 86400
+        want = time.strftime("%d.%m.%Y", time.localtime(seen + 30 * 86400))
+        self.st(phase="done", result="PASS", updated=now, src_seen=seen, src_idle_days=30)
+        out = self.list_out().splitlines()
+        self.assertEqual(len(out), 3)
+        self.assertEqual(out[2], f"  └ Quelle: Frist lief am {want} ab, vermutlich abgeschaltet")
+        s = self.w2u.job_state("j1")
+        self.assertEqual(self.w2u.src_line(s),
+                         f" Quelle (Frist lief am {want} ab, vermutlich abgeschaltet): rsync://h/f/A/N")
 
     def test_cmd_list_ohne_wert_wie_bisher(self):
         import time
@@ -586,17 +611,33 @@ class TestQuelleAus(Base):
         self.assertEqual(self.list_out(), want)
 
     def test_tui_detailzeile(self):
-        self.st(phase="done", result="PASS", updated=1, src_seen=1766059200, src_idle_days=30)
+        import time
+        now = int(time.time())
+        seen = now - 86400
+        want = time.strftime("%d.%m.%Y", time.localtime(seen + 30 * 86400))
+        self.st(phase="done", result="PASS", updated=now, src_seen=seen, src_idle_days=30)
         s = self.w2u.job_state("j1")
         self.assertEqual(self.w2u.src_line(s),
-                         " Quelle (schließt frühestens am 17.01.2026): rsync://h/f/A/N")
+                         f" Quelle (schließt frühestens am {want}): rsync://h/f/A/N")
         # lange Quelle (wie im Ernstfall, 85 Zeichen), TUI-Breite 80: das Datum
         # muss die Kuerzung ueberleben
         lang = dict(s, src="rsync://192.168.2.246/i/Konvertertierung_tomedo/Konverter_50770_S3/MediDok2CSV/Bilder")
-        self.assertIn("17.01.2026", self.w2u.src_line(lang)[:79])
-        self.st(phase="done", result="PASS", updated=1)
+        self.assertIn(want, self.w2u.src_line(lang)[:79])
+        # laufender Auftrag: kein Datum (es waere zu frueh, der Lauf schiebt es)
+        self.assertEqual(self.w2u.src_line(dict(s, label="läuft")), " Quelle: rsync://h/f/A/N")
+        self.assertEqual(self.w2u.src_line(dict(s, label="keine Antwort")), " Quelle: rsync://h/f/A/N")
+        self.st(phase="done", result="PASS", updated=now)
         s = self.w2u.job_state("j1")
         self.assertEqual(self.w2u.src_line(s), " Quelle: rsync://h/f/A/N")
+
+    def test_tz_wird_zurueckgesetzt(self):
+        # Review-Fund (abgelehnt, hier belegt): TZ=UTC sickert nicht in spaetere
+        # Testklassen durch - Base.tearDown stellt os.environ wieder her.
+        self.assertEqual(os.environ.get("TZ"), "UTC")
+        backup = self.tz_backup
+        self.tearDown()
+        self.assertEqual(os.environ.get("TZ"), backup)
+        self.setUp()
 
 
 class TestTuiSafe(Base):

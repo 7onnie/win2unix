@@ -339,12 +339,31 @@ Gegenprobe: dasselbe, aber vorher `rsync rsync://<ip>/` von Linux -> bleibt an.
 
 ## 11. Abweichungen bei der Umsetzung
 
-- **Reihenfolge im Waechter (5.1):** der Helfer startet VOR `taskkill`, nicht danach.
-  Grund: endet rsync.exe, endet die Schleife (Flag) und mit ihr die Aufgabe - die
-  Aufgabenplanung koennte den Waechter dabei mitbeenden, bevor er den Helfer
-  gestartet hat. Der Helfer wartet ohnehin selbst, bis rsync.exe weg ist (und
-  beendet es nach 2 min). Aufgabe und Firewall-Regel sind weiterhin zuerst weg.
-  S7 prueft: Vermerk < Flag < Aufgabe < Firewall < Helfer < taskkill.
+- **Reihenfolge im Waechter (5.1), nach dem Review:** Vermerk < Flag < Firewall-
+  Regel weg < Helfer kopieren < Helfer-Aufgabe anlegen < Helfer starten < Aufgabe
+  win2unix-rsyncd loeschen < taskkill. Grund: ob `schtasks /Delete` auf die
+  LAUFENDE Aufgabe ihren Prozessbaum mitbeendet, ist ohne Windows nicht pruefbar.
+  Endete der Waechter dort, ist alles andere schon getan. Der Helfer wartet
+  selbst, bis rsync.exe weg ist (und beendet es nach 2 min). Ebenso loescht der
+  Helfer seine Beidatei VOR der eigenen Aufgabe.
+- **Helfer-Aufgabe aus XML (Review):** ein schlichtes `schtasks /Create /SC ONCE`
+  erbt "nur mit Netzteil starten / bei Akku beenden". START legt deshalb aus
+  `w2u-abschalten.task.template` (Akku-Bedingungen aus, kein Ausloeser, SYSTEM,
+  Pfad des Helfers XML-escaped eingesetzt) die Datei `w2u-abschalten.xml` (UTF-16)
+  an und laesst sie liegen; der Waechter registriert sie per `/XML`. Scheitert
+  das (aelteres START, PowerShell-Fehler), folgt das schlichte `/Create`, danach
+  `start "" cmd /c`.
+- **Ruecknahme (Review):** der Helfer prueft `w2u-abschalten.flag` im Ordner in
+  jeder Warterunde, vor `taskkill` und unmittelbar vor dem ersten Loeschen. Fehlt
+  es (START lief erneut), beendet er nichts und loescht nichts. Nach dem ersten
+  Loeschen nicht mehr (die Runden loeschen das Flag selbst): Restfenster ~1 min.
+- **Frist = Laufzeit (Review, bewusst):** gezaehlt werden Sekunden, in denen der
+  Waechter laeuft. Ein nachts ausgeschalteter PC (10 h/Tag an) schaltet erst nach
+  ~72 Kalendertagen ab. Steht im START-Fenster und im README. Eine Variante mit
+  Kalenderbezug ist als eigenes Issue offen.
+- **Linux-Anzeige (Review):** kein Datum, solange der Auftrag laeuft ("läuft",
+  "startet neu", "keine Antwort") - in list UND TUI (`src_note`). Ist die Frist
+  vorbei: "Frist lief am TT.MM.JJJJ ab, vermutlich abgeschaltet".
 - **Filter (4.3 Schritt 2):** je Loopback-Muster ein eigenes `findstr /V /L /I`
   statt mehrerer `/C:` in einem findstr (vorsorglich: mehrere Literale
   unterschiedlicher Laenge sollen Treffer verfehlen koennen - hier nicht gemessen). Gezaehlt wird per `find /c` in eine

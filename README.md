@@ -53,12 +53,18 @@ win2unix-Ordner löschen (Helfer `w2u-abschalten.cmd`, als eigene Einmal-Aufgabe
   „läuft bereits"). Die eigenen Proben des Wächters über 127.0.0.1 zählen nicht.
 - Gezählt wird Leerlaufzeit, **kein Kalenderdatum** (`w2u-idle.txt` im Ordner): die Frist
   übersteht einen Neustart, Zeit, in der der Rechner aus ist oder schläft, zählt nicht mit —
-  sie kann sich also nur verlängern, nie verkürzen.
+  sie kann sich also nur verlängern, nie verkürzen. Gemeint sind 30 Tage
+  **Laufzeit des Rechners**: ein Praxis-PC, der nachts ausgeschaltet wird (etwa 10 Stunden am Tag an), schaltet
+  den Server erst nach rund 72 Kalendertagen ab. Das Datum auf der Linux-Seite ist deshalb ein
+  „frühestens".
 - Die Frist steht als `set "_IdleDays=30"` oben in `rsyncd-watch.cmd`.
 - Gelöscht wird nur, was win2unix mitbringt oder anlegt. Liegen fremde Dateien im Ordner
   (z. B. direkt auf den Desktop entpackt), bleiben sie samt Ordner stehen; der Vermerk nennt sie.
 - Linux sieht das Datum: `w2u list` zeigt bei Aufträgen, die nicht laufen, eine Zeile
   `└ Quelle schließt frühestens am TT.MM.JJJJ`, der Abschlussbericht eine Zeile `Quelle aus`.
+  Ist das Datum vorbei, heißt die Zeile `└ Quelle: Frist lief am TT.MM.JJJJ ab, vermutlich
+  abgeschaltet` (vermutlich, weil ausgeschaltete Zeit die Frist verlängert). Während ein Auftrag
+  läuft, steht kein Datum da: der Lauf verbindet selbst und schiebt die Frist.
   „Frühestens", weil jeder spätere Zugriff die Frist wieder verschiebt. `w2u list` allein
   verbindet nicht und hält die Quelle deshalb nicht am Leben, `rsync rsync://<IP>/` schon.
   Eine ältere Windows-Seite ohne diese Funktion liefert kein Datum — dann fehlt die Zeile.
