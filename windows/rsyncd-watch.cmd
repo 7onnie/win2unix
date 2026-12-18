@@ -113,7 +113,7 @@ if not exist "%_IdleFile%" goto IdleReset
 :: Nur Ziffern erlaubt. Geprueft wird die DATEI per findstr, nicht die
 :: Variable: so wird kein fremder Inhalt je als Befehlszeile ausgewertet.
 findstr /R /V /X /C:"[0123456789]*" "%_IdleFile%" >nul 2>&1
-if not errorlevel 1 goto IdleReset
+if not errorlevel 1 goto IdleBad
 set /p "_Idle=" <"%_IdleFile%"
 for /f "usebackq skip=1 delims=" %%L in ("%_IdleFile%") do if not defined _Base set "_Base=%%L"
 if not defined _Idle goto IdleReset
@@ -136,6 +136,12 @@ set /a _Idle+=_Every+_Waited
 :: Ein Zyklus kann nicht mehr hinzufuegen - groesser heisst manipuliert/kaputt.
 if %_Idle% GTR %_IdleCap% goto IdleReset
 goto IdleSave
+
+:IdleBad
+:: Sichtbar machen, warum die Frist neu beginnt - typisch: von Hand mit
+:: "echo 2591900 > w2u-idle.txt" (Leerzeichen am Ende) oder per PowerShell
+:: (UTF-16) geschrieben. Richtig in cmd: >w2u-idle.txt echo 2591900
+>>"rsyncd.log" echo %date% %time% [win2unix] Waechter: %_IdleFile% enthaelt nicht nur Ziffern - Leerlauf-Frist beginnt neu
 
 :IdleReset
 set "_Idle=0"
@@ -178,7 +184,9 @@ if errorlevel 1 >>"%_Note%" echo %date% %time% win2unix: Aufgabe win2unix-rsyncd
 netsh advfirewall firewall delete rule name="win2unix rsync" >nul 2>&1
 if errorlevel 1 >>"%_Note%" echo %date% %time% win2unix: Firewall-Regel "win2unix rsync" liess sich nicht loeschen (oder fehlte)
 copy /y "w2u-abschalten.cmd" "%_Pd%\w2u-abschalten.cmd" >nul 2>&1
->"%_Pd%\w2u-abschalten.dir" echo %CD%
+:: "cd" ohne Argument gibt den Ordner aus - anders als "echo %CD%" auch dann
+:: vollstaendig, wenn der Pfad ein & enthaelt.
+>"%_Pd%\w2u-abschalten.dir" cd
 schtasks /Create /TN "win2unix-abschalten" /SC ONCE /ST 00:00 /RU SYSTEM /RL HIGHEST /TR "%_Pd%\w2u-abschalten.cmd" /F >nul 2>&1
 if errorlevel 1 goto ShutdownFallback
 schtasks /Run /TN "win2unix-abschalten" >nul 2>&1
@@ -204,8 +212,9 @@ exit /b 0
 
 :CountConn
 :: Zahl der Verbindungen von aussen im rsyncd.log nach _Conn. Je Loopback-
-:: Muster ein eigenes findstr /V (mehrere /C: in EINEM findstr verfehlen bei
-:: unterschiedlich langen Mustern nachweislich Treffer). Gezaehlt wird ueber
+:: Muster ein eigenes findstr /V (vorsorglich: mehrere /C: in EINEM findstr
+:: sollen bei unterschiedlich langen Mustern Treffer verfehlen koennen - hier
+:: nicht gemessen, es gibt kein Windows zum Testen). Gezaehlt wird ueber
 :: eine Datei statt for /f: keine ^|-Maskierung. Fehlt das Log: 0.
 set "_Conn=0"
 del /q "%_ConnTmp%" >nul 2>&1

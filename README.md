@@ -433,8 +433,10 @@ Zugriffs-Filter läuft in `tests/test_abschalten_log.sh` gegen ein echtes Daemon
 Löschliste und die Zählerentscheidung in `tests/test_abschalten_static.sh`. Ungeprüft sind das
 echte Cygwin-Logformat, `schtasks` (Einmal-Aufgabe, Löschen der laufenden Aufgabe), `findstr` auf
 das offene Log, gesperrte Dateien nach `taskkill` und `eventcreate` unter SYSTEM. Abnahme auf
-echtem Windows: `2591900` in `C:\win2unix\w2u-idle.txt` schreiben, der nächste Zyklus (≤ 6 min)
-schaltet ab. Gegenprobe: vorher `rsync rsync://<IP>/` von Linux — dann bleibt er an.
+echtem Windows: in einem Administrator-`cmd` in `C:\win2unix` genau `>w2u-idle.txt echo 2591900`
+eingeben (nicht `echo … > w2u-idle.txt`, das hängt ein Leerzeichen an, und nicht PowerShell `>`,
+das schreibt UTF-16 — beides gilt als unlesbar und beginnt die Frist neu); der nächste Zyklus
+(≤ 6 min) schaltet ab. Gegenprobe: vorher `rsync rsync://<IP>/` von Linux — dann bleibt er an.
 
 ## Lizenz
 

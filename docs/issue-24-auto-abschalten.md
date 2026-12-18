@@ -322,7 +322,11 @@ ausgelieferten Dateien ziehen und gegen echte Daten laufen laesst.
 - `eventcreate` unter SYSTEM mit neuer Quelle "win2unix".
 
 Abnahme auf echtem Windows, sobald eines da ist: Zaehlerstand `2591900` in
-`w2u-idle.txt` schreiben (kein Eingriff in `_IdleDays`) -> naechster Zyklus
+`w2u-idle.txt` schreiben (kein Eingriff in `_IdleDays`), und zwar GENAU so in
+einem Administrator-cmd im Ordner: `>w2u-idle.txt echo 2591900`. Nicht
+`echo 2591900 > w2u-idle.txt` (Leerzeichen am Ende) und nicht per PowerShell
+`>` (UTF-16) - beides ist "nicht nur Ziffern", der Waechter beginnt die Frist
+dann neu und vermerkt das im rsyncd.log -> naechster Zyklus
 schaltet ab; Vermerk, Event, Ordner weg, Firewall-Regel weg, beide Aufgaben weg.
 Gegenprobe: dasselbe, aber vorher `rsync rsync://<ip>/` von Linux -> bleibt an.
 
@@ -342,14 +346,19 @@ Gegenprobe: dasselbe, aber vorher `rsync rsync://<ip>/` von Linux -> bleibt an.
   beendet es nach 2 min). Aufgabe und Firewall-Regel sind weiterhin zuerst weg.
   S7 prueft: Vermerk < Flag < Aufgabe < Firewall < Helfer < taskkill.
 - **Filter (4.3 Schritt 2):** je Loopback-Muster ein eigenes `findstr /V /L /I`
-  statt mehrerer `/C:` in einem findstr (bekannter findstr-Fehler bei mehreren
-  Literalen unterschiedlicher Laenge). Gezaehlt wird per `find /c` in eine
+  statt mehrerer `/C:` in einem findstr (vorsorglich: mehrere Literale
+  unterschiedlicher Laenge sollen Treffer verfehlen koennen - hier nicht gemessen). Gezaehlt wird per `find /c` in eine
   Datei `w2u-conn.tmp`, gelesen mit `set /p` - keine `^|`-Maskierung in `for /f`.
 - **Zaehlerdatei pruefen:** nicht-numerischer Inhalt wird per
   `findstr /R /V /X /C:"[0123456789]*"` an der DATEI erkannt (nicht an der
   Variablen - fremder Inhalt wird nie als Befehlszeile ausgewertet). Mehr als 9
   Stellen oder fuehrende Null: 0. Fehlt Zeile 2 (Abnahme schreibt nur
   `2591900`), ist die Basis die aktuelle Zahl und der Zaehler bleibt.
+- **Ordnerpfad fuer den Helfer:** `>"%_Pd%\w2u-abschalten.dir" cd` statt
+  `echo %CD%` (ein `&` im Pfad schnitte die echo-Zeile ab).
+- **Unlesbarer Zaehler** wird im rsyncd.log vermerkt (Sprungmarke `:IdleBad`).
+- **TUI:** das Datum steht VOR der Quell-URL (`Quelle (schließt frühestens am
+  TT.MM.JJJJ): rsync://...`), sonst schnitte eine lange URL es ab.
 - **Schleife:** prueft das Flag zusaetzlich vor jedem (Neu-)Start von rsync.exe.
 - **START** loescht neben `w2u-idle.txt` und dem Flag auch `w2u-idle.tmp`; die
   Frist wird per PowerShell (in START erlaubt) aus der Zeile `set "_IdleDays=N"`

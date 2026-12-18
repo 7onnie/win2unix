@@ -94,6 +94,10 @@ _First="$(ln_of "$_W" '%_IdleFile%')"
 t_assert_eq "ja" "$(ordered "$_Check" "$_First")" "S2 kein Lesen der Zaehlerdatei vor :Check (Wert im Speicher ueberschriebe den Reset durch START)"
 t_assert_eq "ja" "$(has "$_W" '>"%_IdleTmp%" echo %_Idle%')" "Zaehler erst in Zwischendatei, dann move"
 t_assert_eq "ja" "$(has "$_W" 'findstr /R /V /X /C:"[0123456789]*" "%_IdleFile%"')" "nicht-numerischer Inhalt der Zaehlerdatei wird erkannt"
+_Bad="$(ln_of "$_W" ':IdleBad')"
+_BadLog="$(ln_of "$_W" 'enthaelt nicht nur Ziffern' "${_Bad:-1}")"
+_Rst="$(ln_of "$_W" ':IdleReset')"
+t_assert_eq "ja" "$(ordered "$_Bad" "$_BadLog" "$_Rst")" "unlesbarer Zaehler wird im rsyncd.log vermerkt, dann 0"
 t_assert_eq "ja" "$(has "$_W" 'if not defined _Base set "_Base=%_Conn%"')" "fehlende zweite Zeile: Basis = aktuelle Zahl, Zaehler bleibt (Abnahme schreibt nur eine Zeile)"
 
 # ---- S3 / M2: Filter fuer Zugriffe von aussen -------------------------------------
@@ -228,7 +232,7 @@ t_assert_eq "nein" "$(has "$_W" '/SD ')" "S11 kein /SD (Datumsformat haengt vom 
 t_assert_eq "0" "$(grep -c 'start "" /b.*abschalten' "$_W")" "S11 kein start /b fuer den Helfer (Job-Objekt der Aufgabe)"
 t_assert_eq "ja" "$(has "$_W" 'start "" cmd /c "%_Pd%\w2u-abschalten.cmd"')" "S11 Rueckfall ohne /b, wenn schtasks /Create scheitert"
 t_assert_eq "ja" "$(has "$_W" 'copy /y "w2u-abschalten.cmd" "%_Pd%\w2u-abschalten.cmd"')" "Helfer wird nach ProgramData kopiert (der Ordner verschwindet)"
-t_assert_eq "ja" "$(has "$_W" '>"%_Pd%\w2u-abschalten.dir" echo %CD%')" "Ordnerpfad per Beidatei, nicht per /TR-Quoting"
+t_assert_eq "ja" "$(has "$_W" '>"%_Pd%\w2u-abschalten.dir" cd')" "Ordnerpfad per Beidatei (cd, auch mit & im Pfad), nicht per /TR-Quoting"
 
 # ---- S10: Schleife endet auf das Flag -------------------------------------------
 _Rs="$(ln_of "$_L" 'bin\rsync.exe --daemon')"

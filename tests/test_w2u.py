@@ -589,7 +589,11 @@ class TestQuelleAus(Base):
         self.st(phase="done", result="PASS", updated=1, src_seen=1766059200, src_idle_days=30)
         s = self.w2u.job_state("j1")
         self.assertEqual(self.w2u.src_line(s),
-                         " Quelle: rsync://h/f/A/N   (schließt frühestens am 17.01.2026)")
+                         " Quelle (schließt frühestens am 17.01.2026): rsync://h/f/A/N")
+        # lange Quelle (wie im Ernstfall, 85 Zeichen), TUI-Breite 80: das Datum
+        # muss die Kuerzung ueberleben
+        lang = dict(s, src="rsync://192.168.2.246/i/Konvertertierung_tomedo/Konverter_50770_S3/MediDok2CSV/Bilder")
+        self.assertIn("17.01.2026", self.w2u.src_line(lang)[:79])
         self.st(phase="done", result="PASS", updated=1)
         s = self.w2u.job_state("j1")
         self.assertEqual(self.w2u.src_line(s), " Quelle: rsync://h/f/A/N")

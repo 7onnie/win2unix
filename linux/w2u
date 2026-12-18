@@ -470,11 +470,12 @@ def src_close(st: dict) -> str:
 
 
 def src_line(s: dict) -> str:
-    """Detailzeile "Quelle" der TUI, mit Abschaltdatum der Quelle (Issue #24)."""
-    line = f" Quelle: {s['src']}"
+    """Detailzeile "Quelle" der TUI, mit Abschaltdatum der Quelle (Issue #24).
+    Das Datum steht VOR der URL: die Zeile wird auf Fensterbreite gekuerzt, und
+    Quell-URLs sind oft ueber 80 Zeichen lang."""
     if s.get("src_close"):
-        line += f"   (schließt frühestens am {s['src_close']})"
-    return line
+        return f" Quelle (schließt frühestens am {s['src_close']}): {s['src']}"
+    return f" Quelle: {s['src']}"
 
 
 def job_state(name) -> dict:
