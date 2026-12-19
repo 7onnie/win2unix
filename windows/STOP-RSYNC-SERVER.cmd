@@ -85,6 +85,7 @@ ping -n 3 127.0.0.1 >nul
 :: START beginnt sauber (es loescht sie ohnehin noch einmal).
 del /q "w2u-idle.txt" >nul 2>&1
 del /q "w2u-idle.tmp" >nul 2>&1
+del /q "w2u-idle.stamp" >nul 2>&1
 del /q "w2u-abschalten.flag" >nul 2>&1
 
 call :PortHolder

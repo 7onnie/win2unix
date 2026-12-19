@@ -151,6 +151,8 @@ del /q "w2u-write.tmp" >nul 2>&1
 :: Server aendert das nichts.
 del /q "w2u-idle.txt" >nul 2>&1
 del /q "w2u-idle.tmp" >nul 2>&1
+:: Issue #25: Beginn der Frist in Kalendertagen = Aenderungsdatum dieser Datei.
+>"w2u-idle.stamp" echo stamp
 del /q "w2u-abschalten.flag" >nul 2>&1
 :: Die Frist in Tagen steht EINMAL, im Waechter (set "_IdleDays=..."). Sie geht
 :: als Marker in den Modul-Kommentar, damit Linux das Abschaltdatum anzeigen
@@ -568,8 +570,8 @@ if defined _IdleDays (
     echo   Vergessen ist kein Problem: nach !_IdleDays! Tagen ohne Zugriff von aussen
     echo   schaltet sich der Server selbst ab, entfernt Aufgabe und Firewall-Regel
     echo   und loescht diesen Ordner. Jeder Zugriff von Linux und jeder Aufruf
-    echo   dieser Datei beginnt die Frist neu. Zeit, in der der Rechner aus ist, zaehlt nicht mit
-    echo   ^(die Frist verlaengert sich dann^). Vermerk danach:
+    echo   dieser Datei beginnt die Frist neu. Gemeint sind Kalendertage: auch Zeit, in der
+    echo   der Rechner aus ist, zaehlt mit. Vermerk danach:
     echo   %ProgramData%\win2unix-abgeschaltet.log
 )
 echo  ========================================================

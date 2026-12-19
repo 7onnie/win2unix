@@ -30,18 +30,26 @@
 :: (w2u-abschalten.cmd) loescht danach diesen Ordner. Wer vergisst, STOP
 :: aufzurufen, laesst so kein offenes Loch auf Dauer stehen.
 ::
-:: Gemessen wird OHNE Kalenderdatum (Format haengt vom Gebietsschema ab, wmic
-:: fehlt ab Windows 11 24H2): der Waechter zaehlt Leerlauf-Sekunden in
-:: w2u-idle.txt (Zeile 1: Sekunden, Zeile 2: zuletzt gesehene Zahl der
-:: Verbindungen von aussen) und liest die Datei in JEDEM Zyklus neu - so
-:: setzt START die Frist zurueck, indem es die Datei loescht, und die Frist
-:: uebersteht einen Neustart. Zeit, in der der Rechner aus ist, zaehlt nicht:
-:: die Frist kann sich nur verlaengern. Ein Zugriff ist eine neue Zeile
+:: Frist in KALENDERTAGEN (Issue #25): Beginn der Frist ist das Aenderungsdatum
+:: der Stempeldatei w2u-idle.stamp. Sie wird bei START und bei jedem Zugriff
+:: von aussen neu geschrieben; "forfiles /D -N" vergleicht das Datum selbst
+:: (kein Kalenderdatum in cmd, unabhaengig vom Gebietsschema, kein wmic). Zeit,
+:: in der der Rechner aus ist oder schlaeft, zaehlt also mit.
+:: Zusaetzlich bleibt der Laufzeitzaehler als UNTERGRENZE: abgeschaltet wird
+:: nur, wenn der Stempel _IdleDays Tage alt ist UND der Waechter seit dem
+:: letzten Zugriff mindestens _IdleMinDays Tage gelaufen ist - eine
+:: vorgestellte Systemuhr schaltet nicht sofort ab. Fail-closed: fehlt der
+:: Stempel, oder ist forfiles nicht benutzbar, gilt die Frist als abgelaufen
+:: (es greift dann die Mindest-Laufzeit), statt ewig weiterzulaufen.
+:: Der Zaehler: w2u-idle.txt (Zeile 1: Sekunden, Zeile 2: zuletzt gesehene Zahl
+:: der Verbindungen von aussen), in JEDEM Zyklus neu gelesen - START loescht
+:: ihn zum Zuruecksetzen, er uebersteht einen Neustart. Ein Zugriff ist eine neue Zeile
 :: "] connect" + " from" im rsyncd.log, deren Adresse nicht Loopback ist -
 :: die eigenen Proben ueber 127.0.0.1 zaehlen nicht. Eigene Logtexte dieses
 :: Waechters duerfen diese Zeichenfolge NIE enthalten, sonst zaehlte er sich
-:: selbst (Statik-Test S4). Im Zweifel laeuft der Server weiter: ein
-:: unlesbarer, leerer oder unplausibler Zaehler gilt als 0.
+:: selbst (Statik-Test S4). Ein unlesbarer, leerer oder unplausibler
+:: Zaehler gilt als 0 (die Mindest-Laufzeit beginnt neu), der Stempel wird
+:: davon nicht beruehrt.
 :: ===========================================================================
 cd /d "%~dp0"
 set "_Every=300"
@@ -54,6 +62,8 @@ set "_OkFile=rsyncd-watch.ok"
 set "_Fail=0"
 set "_IdleDays=30"
 set "_IdleFile=w2u-idle.txt"
+set "_StampFile=w2u-idle.stamp"
+set "_IdleMinDays=7"
 set "_IdleTmp=w2u-idle.tmp"
 set "_ConnTmp=w2u-conn.tmp"
 set "_StopFlag=w2u-abschalten.flag"
@@ -64,6 +74,7 @@ set /a _EveryPing=_Every+1
 set /a _GracePing=_Grace+1
 set /a _IdleMax=_IdleDays*86400
 set /a _IdleCap=_IdleMax+2*_Every
+set /a _IdleMin=_IdleMinDays*86400
 set "_Waited=0"
 if "%~1"=="probe" goto Probe
 
@@ -129,13 +140,22 @@ if not "%_Base:~1%"=="" if "%_Base:~0,1%"=="0" goto IdleReset
 :: Mehr Verbindungen als beim letzten Mal: Zugriff von aussen. Weniger: das
 :: Log wurde gekuerzt oder ersetzt - auch das setzt zurueck (bewusst: das tut
 :: nur ein Mensch, und eine laengere Frist ist der harmlose Fehler).
-if %_Conn% GTR %_Base% goto IdleReset
-if %_Conn% LSS %_Base% goto IdleReset
+if %_Conn% GTR %_Base% goto IdleAccess
+if %_Conn% LSS %_Base% goto IdleAccess
 :: Tatsaechliche Dauer des Zyklus: Pause plus Wartezeit auf die Probe.
 set /a _Idle+=_Every+_Waited
 :: Ein Zyklus kann nicht mehr hinzufuegen - groesser heisst manipuliert/kaputt.
 if %_Idle% GTR %_IdleCap% goto IdleReset
 goto IdleSave
+
+:IdleAccess
+:: Zugriff von aussen: die Stempeldatei neu schreiben - ihr Aenderungsdatum IST
+:: der Beginn der Frist (Kalendertage, Issue #25). Gelingt das nicht, bleibt
+:: der alte Stempel oder keiner: das gilt als abgelaufen (fail-closed), nach
+:: der Mindest-Laufzeit schaltet der Waechter dann ab. NUR hier wird der Stempel
+:: erneuert (nicht bei einem beschaedigten Zaehler, siehe :IdleBad).
+call :TouchStamp
+goto IdleReset
 
 :IdleBad
 :: Sichtbar machen, warum die Frist neu beginnt - typisch: von Hand mit
@@ -152,12 +172,18 @@ set "_Idle=0"
 >"%_IdleTmp%" echo %_Idle%
 >>"%_IdleTmp%" echo %_Conn%
 move /y "%_IdleTmp%" "%_IdleFile%" >nul 2>&1
-if %_Idle% LSS %_IdleMax% goto Wait
+:: Zwei Bedingungen, beide noetig (Issue #25): die Mindest-Laufzeit (Zaehler,
+:: Untergrenze gegen eine vorgestellte Systemuhr) UND der Kalender (Stempel
+:: aelter als _IdleDays Tage). Erst die billige, dann forfiles.
+if %_Idle% LSS %_IdleMin% goto Wait
+call :CalExpired
+if not defined _Expired goto Wait
 :: Frist abgelaufen. Unmittelbar davor noch einmal zaehlen: startet gerade
 :: jetzt ein Transfer, wird NICHT abgeschaltet.
 set "_Seen=%_Conn%"
 call :CountConn
 if "%_Conn%"=="%_Seen%" goto Shutdown
+call :TouchStamp
 >"%_IdleTmp%" echo 0
 >>"%_IdleTmp%" echo %_Conn%
 move /y "%_IdleTmp%" "%_IdleFile%" >nul 2>&1
@@ -217,6 +243,28 @@ exit /b 0
 bin\rsync.exe --contimeout=%_ConTimeout% --timeout=%_IoTimeout% rsync://127.0.0.1/ >nul 2>&1
 if not "%errorlevel%"=="0" exit /b 1
 >"%_OkFile%" echo ok
+exit /b 0
+
+:TouchStamp
+:: Stempel neu schreiben = Frist beginnt jetzt (Datum macht das Dateisystem,
+:: kein Kalenderdatum in cmd).
+>"%_StampFile%" echo stamp
+exit /b 0
+
+:CalExpired
+:: _Expired gesetzt = Stempel ist _IdleDays Kalendertage oder aelter ODER die
+:: Zeitquelle ist nicht lesbar. forfiles /D -N trifft Dateien, deren
+:: Aenderungsdatum N Tage oder mehr zurueckliegt (N als Zahl, unabhaengig vom
+:: Gebietsschema). forfiles meldet "nicht gefunden" und "kann ich nicht" beide
+:: mit rc 1; deshalb zuerst ohne /D: scheitert schon das (kein Stempel, kein
+:: forfiles, keine Rechte), ist die Zeitquelle unbrauchbar und es gilt als
+:: abgelaufen - fail-closed, abschalten statt ewig weiterlaufen.
+set "_Expired="
+forfiles /P . /M "%_StampFile%" >nul 2>&1
+if errorlevel 1 set "_Expired=1"
+if defined _Expired exit /b 0
+forfiles /P . /M "%_StampFile%" /D -%_IdleDays% >nul 2>&1
+if not errorlevel 1 set "_Expired=1"
 exit /b 0
 
 :CountConn

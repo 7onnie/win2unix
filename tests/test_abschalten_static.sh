@@ -88,7 +88,7 @@ _Write="$(ln_of "$_W" 'move /y "%_IdleTmp%" "%_IdleFile%"' "${_Check:-1}")"
 t_assert_eq "ja" "$(ordered "$_Check" "$_Clear" "$_Read" "$_End")" "S2 Zaehler wird INNERHALB der Schleife gelesen, nach dem Leeren der Variablen"
 # Geschrieben werden muss VOR der Entscheidung "unter der Grenze -> warten" -
 # sonst landet der fortgeschriebene Stand nur im Speicher und geht verloren.
-_Lim0="$(ln_of "$_W" 'if %_Idle% LSS %_IdleMax% goto Wait')"
+_Lim0="$(ln_of "$_W" 'if %_Idle% LSS %_IdleMin% goto Wait')"
 t_assert_eq "ja" "$(ordered "$_Check" "$_Read" "$_Write" "$_Lim0" "$_End")" "Persistenz: Zaehler wird je Zyklus in die Datei geschrieben, vor dem Warten"
 _First="$(ln_of "$_W" '%_IdleFile%')"
 t_assert_eq "ja" "$(ordered "$_Check" "$_First")" "S2 kein Lesen der Zaehlerdatei vor :Check (Wert im Speicher ueberschriebe den Reset durch START)"
@@ -143,19 +143,24 @@ t_assert_eq "0" "$_Self" "S4 kein eigener Logtext enthaelt 'connect from'"
 t_assert_eq "ja" "$(has "$_W" 'set /a _IdleCap=_IdleMax+2*_Every')" "S5 Plausibilitaetsgrenze = Frist + zwei Zyklen"
 # Die Vergleiche der .cmd, Zeile fuer Zeile. Genau diese Operatoren bildet
 # w24_decide unten nach; aendert sich einer, wird dieser Block rot.
-t_assert_eq "ja" "$(has "$_W" 'if %_Conn% GTR %_Base% goto IdleReset')" "M11 mehr Verbindungen als Basis -> Zaehler 0 (Frist-Reset)"
-t_assert_eq "ja" "$(has "$_W" 'if %_Conn% LSS %_Base% goto IdleReset')" "M11 weniger Verbindungen (Log gekuerzt) -> Zaehler 0"
 t_assert_eq "ja" "$(has "$_W" 'set /a _Idle+=_Every+_Waited')" "M11 gleich -> Zyklusdauer dazu"
 t_assert_eq "ja" "$(has "$_W" 'if %_Idle% GTR %_IdleCap% goto IdleReset')" "M11 unplausibel grosser Zaehler -> 0"
-t_assert_eq "ja" "$(has "$_W" 'if %_Idle% LSS %_IdleMax% goto Wait')" "M11 unter der Grenze -> weiter warten"
+t_assert_eq "ja" "$(has "$_W" 'if %_Idle% LSS %_IdleMin% goto Wait')" "M11 unter der Mindest-Laufzeit -> weiter warten"
+t_assert_eq "ja" "$(has "$_W" 'set /a _IdleMin=_IdleMinDays*86400')" "Issue #25: Mindest-Laufzeit aus _IdleMinDays"
+t_assert_eq "ja" "$(grep -qx 'set "_IdleMinDays=7"' "$_W" && echo ja || echo nein)" "Issue #25: Mindest-Laufzeit 7 Tage (Untergrenze gegen vorgestellte Uhr)"
+t_assert_eq "ja" "$(has "$_W" 'if %_Conn% GTR %_Base% goto IdleAccess')" "Issue #25: mehr Verbindungen -> Zugriff (Stempel neu)"
+t_assert_eq "ja" "$(has "$_W" 'if %_Conn% LSS %_Base% goto IdleAccess')" "Issue #25: weniger Verbindungen -> Zugriff (Stempel neu)"
 t_assert_eq "ja" "$(has "$_W" 'if not "%_Idle:~9%"=="" goto IdleReset')" "M11 mehr als 9 Stellen -> 0 (32 bit)"
 t_assert_eq "ja" "$(has "$_W" 'if "%_Idle:~0,1%"=="0" goto IdleReset')" "M11 fuehrende Null (oktal in set /a) -> 0"
 
 # bash-Nachbildung von :Idle. Eingabe: Dateiinhalt (Zeilen mit \n), aktuelle
 # Zahl, Wartezeit der Probe. Ausgabe: "<idle> <basis> <aktion>".
+# $4 = Alter des Stempels in Tagen, "fehlt" (kein Stempel / forfiles unbrauchbar
+# -> fail-closed: gilt als abgelaufen) oder leer = 0 (frisch). Ein Zugriff
+# (Verbindungszahl aendert sich) schreibt den Stempel neu: Alter 0.
 w24_decide() {
-    local _Content="$1" _Conn="$2" _Waited="$3" _Every=300 _Days=30
-    local _Max=$((_Days * 86400)) _Cap _Idle="" _Base="" _Reset=nein _L1 _L2
+    local _Content="$1" _Conn="$2" _Waited="$3" _Age="${4:-0}" _Every=300 _Days=30 _MinDays=7
+    local _Max=$((_Days * 86400)) _Min=$((_MinDays * 86400)) _Cap _Idle="" _Base="" _Reset=nein _L1 _L2 _Access=nein _Exp=nein
     _Cap=$((_Max + 2 * _Every))
     if [ "$_Content" = "<fehlt>" ]; then
         _Reset=ja
@@ -176,6 +181,7 @@ w24_decide() {
     if [ "$_Reset" = "nein" ]; then
         if [ "$_Conn" -gt "$_Base" ] || [ "$_Conn" -lt "$_Base" ]; then
             _Reset=ja
+            _Access=ja
         fi
     fi
     if [ "$_Reset" = "nein" ]; then
@@ -183,10 +189,14 @@ w24_decide() {
         [ "$_Idle" -gt "$_Cap" ] && _Reset=ja
     fi
     [ "$_Reset" = "ja" ] && _Idle=0
-    if [ "$_Idle" -lt "$_Max" ]; then
-        printf '%s %s warten\n' "$_Idle" "$_Conn"
-    else
+    [ "$_Access" = "ja" ] && _Age=0
+    if [ "$_Age" = "fehlt" ] || [ "$_Age" -ge "$_Days" ]; then
+        _Exp=ja
+    fi
+    if [ "$_Idle" -ge "$_Min" ] && [ "$_Exp" = "ja" ]; then
         printf '%s %s abschalten\n' "$_Idle" "$_Conn"
+    else
+        printf '%s %s warten\n' "$_Idle" "$_Conn"
     fi
 }
 t_assert_eq "605 4 warten" "$(w24_decide "$(printf '300\n4')" 4 5)" "M11 gleich -> +Zyklus"
@@ -199,13 +209,29 @@ t_assert_eq "0 4 warten" "$(w24_decide "$(printf '12a\n4')" 4 5)" "M11 Datei '12
 t_assert_eq "0 4 warten" "$(w24_decide "$(printf '0300\n4')" 4 5)" "M11 fuehrende Null -> 0"
 t_assert_eq "0 4 warten" "$(w24_decide "$(printf '9999999\n4')" 4 5)" "M11 Zaehler 9 999 999 -> 0"
 t_assert_eq "0 4 warten" "$(w24_decide "$(printf '1234567890\n4')" 4 5)" "M11 zehn Stellen -> 0"
-t_assert_eq "2592005 4 abschalten" "$(w24_decide "$(printf '2591700\n4')" 4 5)" "M11 2 591 700 + Zyklus -> abschalten"
-t_assert_eq "2592205 4 abschalten" "$(w24_decide "2591900" 4 5)" "M11 Abnahme: nur Zeile 1 (2591900) -> Basis = aktuell, abschalten"
-t_assert_eq "0 4 warten" "$(w24_decide "$(printf '2591900\n3')" 4 5)" "M11 Zugriff im letzten Zyklus -> kein Abschalten"
+t_assert_eq "2592005 4 abschalten" "$(w24_decide "$(printf '2591700\n4')" 4 5 31)" "M11 Kalender 31 Tage + Zaehler 2 591 700 + Zyklus -> abschalten"
+t_assert_eq "2592205 4 abschalten" "$(w24_decide "2591900" 4 5 31)" "M11 Abnahme: nur Zeile 1 (2591900) -> Basis = aktuell, abschalten"
+t_assert_eq "0 4 warten" "$(w24_decide "$(printf '2591900\n3')" 4 5 31)" "M11 Zugriff im letzten Zyklus -> kein Abschalten (Stempel neu)"
+
+# ---- Issue #25: Frist in Kalendertagen --------------------------------------------
+# Rechner war zwischendurch aus: der Zaehler (Laufzeit) ist klein, der Kalender abgelaufen.
+t_assert_eq "604805 4 abschalten" "$(w24_decide "$(printf '604500\n4')" 4 5 45)" "K1 Stempel 45 Tage alt, Laufzeit knapp ueber 7 Tagen (PC nachts aus) -> abschalten"
+t_assert_eq "604805 4 abschalten" "$(w24_decide "$(printf '604500\n4')" 4 5 30)" "K2 Stempel genau 30 Tage alt (forfiles /D -30 trifft) -> abschalten"
+t_assert_eq "604805 4 warten" "$(w24_decide "$(printf '604500\n4')" 4 5 29)" "K3 Stempel 29 Tage alt -> warten, auch bei langer Laufzeit"
+t_assert_eq "2592005 4 warten" "$(w24_decide "$(printf '2591700\n4')" 4 5 10)" "K3b Stempel 10 Tage alt, Zaehler ueber 30 Tagen -> Kalender gewinnt, warten"
+t_assert_eq "305 4 warten" "$(w24_decide "$(printf '0\n4')" 4 5 400)" "K4 Systemuhr vorgestellt (Stempel 400 Tage alt), Laufzeit 0 -> nicht sofort abschalten"
+t_assert_eq "605 4 warten" "$(w24_decide "$(printf '300\n4')" 4 5 400)" "K4b Uhr vorgestellt, kaum Laufzeit -> warten (Untergrenze)"
+t_assert_eq "604805 4 abschalten" "$(w24_decide "$(printf '604500\n4')" 4 5 400)" "K4c Uhr vorgestellt, aber 7 Tage echte Laufzeit seit dem letzten Zugriff -> abschalten"
+t_assert_eq "604805 4 abschalten" "$(w24_decide "$(printf '604500\n4')" 4 5 fehlt)" "K5 Stempel fehlt/unlesbar + Mindest-Laufzeit -> abschalten (fail-closed)"
+t_assert_eq "605 4 warten" "$(w24_decide "$(printf '300\n4')" 4 5 fehlt)" "K5b Stempel fehlt, Laufzeit zu klein -> warten (Untergrenze, keine Sofort-Abschaltung)"
+t_assert_eq "0 5 warten" "$(w24_decide "$(printf '604500\n4')" 5 5 45)" "K6 Zugriff von aussen -> Zaehler 0 und Stempel neu, trotz altem Stempel kein Abschalten"
 
 # ---- S6: zweite Zaehlung unmittelbar vor dem Abschalten ------------------------------
-_Lim="$(ln_of "$_W" 'if %_Idle% LSS %_IdleMax% goto Wait')"
+_Lim="$(ln_of "$_W" 'if %_Idle% LSS %_IdleMin% goto Wait')"
+_Cal="$(ln_of "$_W" 'call :CalExpired' "${_Lim:-1}")"
+_CalGo="$(ln_of "$_W" 'if not defined _Expired goto Wait' "${_Lim:-1}")"
 _Re="$(ln_of "$_W" 'call :CountConn' "${_Lim:-1}")"
+t_assert_eq "ja" "$(ordered "$_Lim" "$_Cal" "$_CalGo" "$_Re")" "Issue #25: erst Mindest-Laufzeit, dann Kalender (forfiles), dann zweite Zaehlung"
 _Go="$(ln_of "$_W" 'if "%_Conn%"=="%_Seen%" goto Shutdown')"
 t_assert_eq "ja" "$(ordered "$_Lim" "$_Re" "$_Go")" "S6 vor dem Abschalten wird noch einmal gezaehlt (Rennen Transfer in letzter Minute)"
 
@@ -384,14 +410,39 @@ _Tpl="$(tr -d '\r' < "$_Win/rsyncd.module.template")"
 t_assert_contains "$_Tpl" "    comment = @LABEL@ [w2u-idle=@IDLEDAYS@d]" "Modul-Template traegt den Marker"
 t_assert_eq "1" "$(printf '%s\n' "$_Tpl" | grep -c '@IDLEDAYS@')" "Platzhalter nur in der comment-Zeile (sonst ersetzte er sich im Kommentar)"
 
-# ---- Review: Frist zaehlt nur Laufzeit -------------------------------------------
-# Der Waechter zaehlt Sekunden, in denen er laeuft (kein Kalenderdatum). Das
-# muss dort stehen, wo der Mensch die Frist liest: im START-Fenster und im README.
-t_assert_eq "ja" "$(has "$_S" 'Zeit, in der der Rechner aus ist, zaehlt nicht mit')" "START-Fenster: ausgeschaltete Zeit verlaengert die Frist"
-t_assert_eq "ja" "$(has "$_Root/README.md" 'Laufzeit des Rechners')" "README: Frist zaehlt Laufzeit, nicht Kalendertage"
+# ---- Issue #25: Frist in Kalendertagen --------------------------------------------
+# Das muss dort stehen, wo der Mensch die Frist liest: START-Fenster und README.
+t_assert_eq "ja" "$(has "$_S" 'Gemeint sind Kalendertage')" "START-Fenster: Frist in Kalendertagen"
+t_assert_eq "nein" "$(has "$_S" 'zaehlt nicht mit')" "START-Fenster: kein Rest von 'ausgeschaltete Zeit zaehlt nicht'"
+t_assert_eq "ja" "$(has "$_Root/README.md" '**Kalendertage**')" "README: Frist zaehlt Kalendertage"
+t_assert_eq "0" "$(grep -c 'Laufzeit des Rechners' "$_Root/README.md")" "README: kein Rest von 'Laufzeit des Rechners'"
+t_assert_eq "ja" "$(has "$_W" 'set "_StampFile=w2u-idle.stamp"')" "Stempeldatei w2u-idle.stamp"
+t_assert_eq "ja" "$(has "$_W" 'forfiles /P . /M "%_StampFile%" /D -%_IdleDays%')" "Kalenderpruefung per forfiles /D -_IdleDays (gebietsschema-unabhaengig)"
+t_assert_eq "ja" "$(has "$_W" '>"%_StampFile%" echo stamp')" "Stempel wird per Umleitung neu geschrieben (Aenderungsdatum = Fristbeginn)"
+# fail-closed: erst forfiles OHNE /D (Stempel vorhanden, forfiles benutzbar?),
+# scheitert das -> abgelaufen. Danach erst die Datumspruefung.
+_CE="$(ln_of "$_W" ':CalExpired')"
+_CE1="$(ln_of "$_W" 'forfiles /P . /M "%_StampFile%" >nul 2>&1' "${_CE:-1}")"
+_CE2="$(ln_of "$_W" 'if errorlevel 1 set "_Expired=1"' "${_CE:-1}")"
+_CE3="$(ln_of "$_W" 'forfiles /P . /M "%_StampFile%" /D -%_IdleDays%' "${_CE:-1}")"
+_CE4="$(ln_of "$_W" 'if not errorlevel 1 set "_Expired=1"' "${_CE3:-1}")"
+t_assert_eq "ja" "$(ordered "$_CE" "$_CE1" "$_CE2" "$_CE3" "$_CE4")" "fail-closed: fehlender/unbenutzbarer Stempel -> abgelaufen, vor der Datumspruefung"
+# Der Zugriff schreibt den Stempel; ein beschaedigter Zaehler nicht.
+_Ia="$(ln_of "$_W" ':IdleAccess')"
+_It="$(ln_of "$_W" 'call :TouchStamp' "${_Ia:-1}")"
+_Ig="$(ln_of "$_W" 'goto IdleReset' "${_It:-1}")"
+_IdleBadL="$(ln_of "$_W" ':IdleBad')"
+_Ir="$(ln_of "$_W" ':IdleReset' "${_Ia:-1}")"
+t_assert_eq "ja" "$(ordered "$_Ia" "$_It" "$_Ig" "$_IdleBadL" "$_Ir")" "Zugriff: Stempel neu, goto :IdleReset - :IdleBad faellt NICHT in :IdleAccess durch (Stempel bleibt bei beschaedigtem Zaehler)"
+t_assert_eq "ja" "$(has "$_S" '>"w2u-idle.stamp" echo stamp')" "START schreibt den Stempel (Fristbeginn)"
+_SSt="$(ln_of "$_S" '>"w2u-idle.stamp" echo stamp')"
+_SExit2="$(ln_of "$_S" 'exit /b 0')"
+_SPort2="$(ln_of "$_S" 'call :PortHolder')"
+t_assert_eq "ja" "$(ordered "$_SSt" "$_SPort2" "$_SExit2")" "START schreibt den Stempel, bevor der Zweig 'laeuft bereits' endet"
 
 # ---- STOP ---------------------------------------------------------------------
 t_assert_eq "ja" "$(has "$_P" 'del /q "w2u-idle.txt"')" "STOP raeumt den Zaehler weg"
+t_assert_eq "ja" "$(has "$_P" 'del /q "w2u-idle.stamp"')" "STOP raeumt den Stempel weg"
 t_assert_eq "ja" "$(has "$_P" 'del /q "w2u-abschalten.flag"')" "STOP raeumt das Flag weg"
 t_assert_eq "nein" "$(has "$_P" 'delete rule')" "STOP laesst die Firewall-Regel weiter stehen (nicht Teil von #24)"
 

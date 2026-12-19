@@ -26,7 +26,7 @@ kann.
 
 | Frage | Antwort |
 |---|---|
-| Zeitmessung | KEIN Kalenderdatum auf Windows. Zaehler "Leerlauf-Sekunden" in einer Datei, je Pruefzyklus fortgeschrieben |
+| Zeitmessung | (ab #25) Kalendertage ueber das Aenderungsdatum von `w2u-idle.stamp` (`forfiles /D -N`), dazu der Zaehler "Leerlauf-Sekunden" als Untergrenze (7 Tage). Urspruenglich nur der Zaehler |
 | Zugriff erkennen | Neue Zeilen `] connect from ` in rsyncd.log, deren Adresse kein Loopback ist |
 | Neustart | Zaehler steht in `w2u-idle.txt`, wird jeden Zyklus neu gelesen; Ausschaltzeit zaehlt nicht mit (Frist verlaengert sich nur) |
 | Abschalten | Waechter: Vermerk, Flag, Aufgabe weg, Firewall weg, rsync.exe beenden. Dann Helfer als eigene Einmal-Aufgabe: Ordner loeschen (Whitelist) |
@@ -357,10 +357,14 @@ Gegenprobe: dasselbe, aber vorher `rsync rsync://<ip>/` von Linux -> bleibt an.
   jeder Warterunde, vor `taskkill` und unmittelbar vor dem ersten Loeschen. Fehlt
   es (START lief erneut), beendet er nichts und loescht nichts. Nach dem ersten
   Loeschen nicht mehr (die Runden loeschen das Flag selbst): Restfenster ~1 min.
-- **Frist = Laufzeit (Review, bewusst):** gezaehlt werden Sekunden, in denen der
-  Waechter laeuft. Ein nachts ausgeschalteter PC (10 h/Tag an) schaltet erst nach
-  ~72 Kalendertagen ab. Steht im START-Fenster und im README. Eine Variante mit
-  Kalenderbezug ist als eigenes Issue offen.
+- **Frist = Kalendertage (Issue #25, loest die Laufzeit-Variante ab):** Beginn der
+  Frist ist das Aenderungsdatum von `w2u-idle.stamp` (START und jeder Zugriff von
+  aussen schreiben sie neu), geprueft per `forfiles /D -N`. Der Laufzeitzaehler
+  bleibt als Untergrenze (`_IdleMinDays`=7: nur mit Stempel >= N Tage UND >= 7 Tage
+  Laufzeit seit dem letzten Zugriff wird abgeschaltet - verstellte Uhr schaltet
+  nicht sofort ab). Fail-closed: fehlender Stempel / unbenutzbares forfiles gilt als
+  abgelaufen (dann greift die Untergrenze). Frueher: ein nachts ausgeschalteter PC
+  schaltete erst nach ~72 Kalendertagen ab.
 - **Linux-Anzeige (Review):** kein Datum, solange der Auftrag laeuft ("läuft",
   "startet neu", "keine Antwort") - in list UND TUI (`src_note`). Ist die Frist
   vorbei: "Frist lief am TT.MM.JJJJ ab, vermutlich abgeschaltet".

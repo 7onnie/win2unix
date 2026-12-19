@@ -51,12 +51,17 @@ win2unix-Ordner löschen (Helfer `w2u-abschalten.cmd`, als eigene Einmal-Aufgabe
 - **Jede neue Aktion beginnt die Frist neu:** jede Verbindung von einer anderen Adresse als
   dem Rechner selbst, und jeder Aufruf von `START-RSYNC-SERVER.cmd` (auch der zweite Klick
   „läuft bereits"). Die eigenen Proben des Wächters über 127.0.0.1 zählen nicht.
-- Gezählt wird Leerlaufzeit, **kein Kalenderdatum** (`w2u-idle.txt` im Ordner): die Frist
-  übersteht einen Neustart, Zeit, in der der Rechner aus ist oder schläft, zählt nicht mit —
-  sie kann sich also nur verlängern, nie verkürzen. Gemeint sind 30 Tage
-  **Laufzeit des Rechners**: ein Praxis-PC, der nachts ausgeschaltet wird (etwa 10 Stunden am Tag an), schaltet
-  den Server erst nach rund 72 Kalendertagen ab. Das Datum auf der Linux-Seite ist deshalb ein
-  „frühestens".
+- Gezählt werden **Kalendertage** (Issue #25): Beginn der Frist ist das Änderungsdatum der
+  Stempeldatei `w2u-idle.stamp` im Ordner (von START und von jedem Zugriff neu geschrieben;
+  `forfiles /D -30` vergleicht das Datum, unabhängig vom Gebietsschema). Die Frist übersteht
+  einen Neustart, und Zeit, in der der Rechner aus ist oder schläft, zählt mit: auch ein
+  Praxis-PC, der nachts ausgeschaltet wird, schaltet nach 30 Kalendertagen ab.
+- Untergrenze gegen eine verstellte Systemuhr: zusätzlich muss der Wächter seit dem letzten
+  Zugriff mindestens 7 Tage gelaufen sein (Laufzeitzähler `w2u-idle.txt`, `_IdleMinDays`). Wird
+  die Uhr vorgestellt, schaltet der Server also nicht sofort ab. Deshalb ist das Datum auf der
+  Linux-Seite ein „frühestens".
+- Fail-closed: fehlt der Stempel oder lässt sich `forfiles` nicht benutzen, gilt die Frist als
+  abgelaufen; nach der Mindest-Laufzeit schaltet der Server ab, statt endlos weiterzulaufen.
 - Die Frist steht als `set "_IdleDays=30"` oben in `rsyncd-watch.cmd`.
 - Gelöscht wird nur, was win2unix mitbringt oder anlegt. Liegen fremde Dateien im Ordner
   (z. B. direkt auf den Desktop entpackt), bleiben sie samt Ordner stehen; der Vermerk nennt sie.
@@ -439,10 +444,14 @@ Zugriffs-Filter läuft in `tests/test_abschalten_log.sh` gegen ein echtes Daemon
 Löschliste und die Zählerentscheidung in `tests/test_abschalten_static.sh`. Ungeprüft sind das
 echte Cygwin-Logformat, `schtasks` (Einmal-Aufgabe, Löschen der laufenden Aufgabe), `findstr` auf
 das offene Log, gesperrte Dateien nach `taskkill` und `eventcreate` unter SYSTEM. Abnahme auf
-echtem Windows: in einem Administrator-`cmd` in `C:\win2unix` genau `>w2u-idle.txt echo 2591900`
-eingeben (nicht `echo … > w2u-idle.txt`, das hängt ein Leerzeichen an, und nicht PowerShell `>`,
-das schreibt UTF-16 — beides gilt als unlesbar und beginnt die Frist neu); der nächste Zyklus
-(≤ 6 min) schaltet ab. Gegenprobe: vorher `rsync rsync://<IP>/` von Linux — dann bleibt er an.
+echtem Windows: in einem Administrator-`cmd` in `C:\win2unix` den Stempel zurückdatieren
+(`powershell -NoProfile -Command "(Get-Item w2u-idle.stamp).LastWriteTime = (Get-Date).AddDays(-31)"`)
+und genau `>w2u-idle.txt echo 604700` eingeben (nicht `echo … > w2u-idle.txt`, das hängt ein
+Leerzeichen an, und nicht PowerShell `>`, das schreibt UTF-16 — beides gilt als unlesbar und
+beginnt die Mindest-Laufzeit neu); der nächste Zyklus (≤ 6 min) schaltet ab. Gegenproben: nur
+der Stempel zurückdatiert (Zähler klein) → bleibt an (Untergrenze); vorher
+`rsync rsync://<IP>/` von Linux → bleibt an (Stempel neu); Stempel gelöscht → schaltet nach
+der Mindest-Laufzeit ab (fail-closed).
 
 ## Lizenz
 
